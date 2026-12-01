@@ -1,43 +1,212 @@
-import { and, desc, eq, ilike, or, sql } from 'drizzle-orm';
-import Fastify from 'fastify';
+import cookie from '@fastify/cookie';
+import { and, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
+import { ImapFlow } from 'imapflow';
 import { z } from 'zod';
 import { ensureDefaultAccount } from './accounts/bootstrap.js';
+import {
+  createSession,
+  getAuthenticatedUser,
+  hashPassword,
+  SESSION_COOKIE_NAME,
+  verifyPassword,
+} from './auth/service.js';
 import { db } from './db/index.js';
-import { attachments, folders, mailAccounts, messages } from './db/schema.js';
+import { attachments, folders, mailAccounts, messages, sessions, users } from './db/schema.js';
 import { markMessageAsRead, sendEmail } from './mail/actions.js';
+import { encryptSecret } from './security/crypto.js';
+import { assertSafeMailHost } from './security/ssrf.js';
 import { syncAccount } from './sync/engine.js';
 
 const app = Fastify({ logger: true });
+await app.register(cookie);
+
+const authSchema = z.object({
+  email: z.string().email('Некорректный email'),
+  password: z.string().min(6, 'Пароль должен быть не короче 6 символов'),
+});
+
+const addAccountSchema = z.object({
+  emailAddress: z.string().email('Некорректный email ящика'),
+  displayName: z.string().max(100).optional(),
+  imapHost: z.string().min(3),
+  imapPort: z.number().int().min(1).max(65535).default(993),
+  smtpHost: z.string().min(3),
+  smtpPort: z.number().int().min(1).max(65535).default(465),
+  password: z.string().min(1, 'Введите пароль приложения'),
+});
 
 const sendMailSchema = z.object({
+  accountId: z.string().uuid(),
   to: z.string().email('Некорректный email получателя'),
   subject: z.string().max(500).default(''),
   text: z.string().min(1, 'Текст письма не может быть пустым'),
 });
 
+async function requireUser(request: FastifyRequest, reply: FastifyReply) {
+  const user = await getAuthenticatedUser(request);
+  if (!user) {
+    reply.code(401).send({ error: 'Требуется авторизация' });
+    return null;
+  }
+  return user;
+}
+
 app.get('/health', async () => ({ status: 'ok' }));
 
-app.get('/api/folders', async (_request, reply) => {
-  const account = await db.query.mailAccounts.findFirst();
-  if (!account) {
-    return reply.code(404).send({ error: 'Почтовый аккаунт не настроен' });
+// --- Авторизация ---
+app.get('/api/auth/me', async (request) => {
+  const user = await getAuthenticatedUser(request);
+  return user ? { id: user.id, email: user.email } : null;
+});
+
+app.post('/api/auth/register', async (request, reply) => {
+  const parsed = authSchema.safeParse(request.body);
+  if (!parsed.success) {
+    return reply.code(400).send({ error: parsed.error.issues[0]?.message });
   }
 
+  const email = parsed.data.email.toLowerCase().trim();
+  const existing = await db.query.users.findFirst({ where: eq(users.email, email) });
+  if (existing) {
+    return reply.code(409).send({ error: 'Пользователь с таким email уже существует' });
+  }
+
+  const passwordHash = await hashPassword(parsed.data.password);
+  const [created] = await db.insert(users).values({ email, passwordHash }).returning();
+
+  await createSession(created!.id, reply);
+  return { id: created!.id, email: created!.email };
+});
+
+app.post('/api/auth/login', async (request, reply) => {
+  const parsed = authSchema.safeParse(request.body);
+  if (!parsed.success) {
+    return reply.code(400).send({ error: parsed.error.issues[0]?.message });
+  }
+
+  const email = parsed.data.email.toLowerCase().trim();
+  const user = await db.query.users.findFirst({ where: eq(users.email, email) });
+  if (!user || !(await verifyPassword(parsed.data.password, user.passwordHash))) {
+    return reply.code(401).send({ error: 'Неверный email или пароль' });
+  }
+
+  await createSession(user.id, reply);
+  return { id: user.id, email: user.email };
+});
+
+app.post('/api/auth/logout', async (request, reply) => {
+  const sid = request.cookies?.[SESSION_COOKIE_NAME];
+  if (sid) {
+    await db.delete(sessions).where(eq(sessions.id, sid));
+  }
+  reply.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+  return { ok: true };
+});
+
+// --- Почтовые аккаунты ---
+app.get('/api/accounts', async (request, reply) => {
+  const user = await requireUser(request, reply);
+  if (!user) return;
+
+  const list = await db.query.mailAccounts.findMany({
+    where: eq(mailAccounts.userId, user.id),
+  });
+
+  return list.map((a) => ({
+    id: a.id,
+    emailAddress: a.emailAddress,
+    displayName: a.displayName,
+    imapHost: a.imapHost,
+    smtpHost: a.smtpHost,
+  }));
+});
+
+app.post('/api/accounts', async (request, reply) => {
+  const user = await requireUser(request, reply);
+  if (!user) return;
+
+  const parsed = addAccountSchema.safeParse(request.body);
+  if (!parsed.success) {
+    return reply.code(400).send({ error: parsed.error.issues[0]?.message });
+  }
+
+  const data = parsed.data;
+
+  try {
+    await assertSafeMailHost(data.imapHost);
+    await assertSafeMailHost(data.smtpHost);
+
+    // Проверяем подключение по IMAP перед сохранением
+    const probe = new ImapFlow({
+      host: data.imapHost,
+      port: data.imapPort,
+      secure: data.imapPort === 993,
+      auth: { user: data.emailAddress, pass: data.password },
+      logger: false,
+    });
+    await probe.connect();
+    await probe.logout();
+  } catch (err) {
+    return reply.code(400).send({
+      error: err instanceof Error ? err.message : 'Не удалось подключиться к почтовому серверу',
+    });
+  }
+
+  const [created] = await db
+    .insert(mailAccounts)
+    .values({
+      userId: user.id,
+      emailAddress: data.emailAddress,
+      displayName: data.displayName || data.emailAddress,
+      imapHost: data.imapHost,
+      imapPort: data.imapPort,
+      imapSecure: data.imapPort === 993,
+      smtpHost: data.smtpHost,
+      smtpPort: data.smtpPort,
+      smtpSecure: data.smtpPort === 465,
+      encryptedSecret: encryptSecret(data.password),
+    })
+    .returning();
+
+  await syncAccount(created!.id);
+
+  return {
+    id: created!.id,
+    emailAddress: created!.emailAddress,
+    displayName: created!.displayName,
+  };
+});
+
+// --- Папки и письма (с изоляцией по пользователю) ---
+app.get('/api/folders', async (request, reply) => {
+  const user = await requireUser(request, reply);
+  if (!user) return;
+
+  const accounts = await db.query.mailAccounts.findMany({
+    where: eq(mailAccounts.userId, user.id),
+  });
+  if (accounts.length === 0) return [];
+
   return db.query.folders.findMany({
-    where: eq(folders.accountId, account.id),
+    where: inArray(folders.accountId, accounts.map((a) => a.id)),
   });
 });
 
-app.get<{ Querystring: { folderId?: string; q?: string } }>(
+app.get<{ Querystring: { folderId?: string; accountId?: string; unified?: string; q?: string } }>(
   '/api/messages',
   async (request, reply) => {
-    const account = await db.query.mailAccounts.findFirst();
-    if (!account) {
-      return reply.code(404).send({ error: 'Почтовый аккаунт не настроен' });
-    }
+    const user = await requireUser(request, reply);
+    if (!user) return;
 
+    const accounts = await db.query.mailAccounts.findMany({
+      where: eq(mailAccounts.userId, user.id),
+    });
+    if (accounts.length === 0) return [];
+
+    const userAccountIds = accounts.map((a) => a.id);
     const search = request.query.q?.trim();
-    const conditions = [eq(messages.accountId, account.id)];
+    const conditions = [inArray(messages.accountId, userAccountIds)];
 
     if (search) {
       const pattern = `%${search}%`;
@@ -48,18 +217,19 @@ app.get<{ Querystring: { folderId?: string; q?: string } }>(
           sql`${messages.fromAddresses}::text ILIKE ${pattern}`
         )!
       );
+    } else if (request.query.unified === 'true') {
+      const userFolders = await db.query.folders.findMany({
+        where: inArray(folders.accountId, userAccountIds),
+      });
+      const inboxIds = userFolders
+        .filter((f) => f.path.toUpperCase() === 'INBOX')
+        .map((f) => f.id);
+      if (inboxIds.length === 0) return [];
+      conditions.push(inArray(messages.folderId, inboxIds));
+    } else if (request.query.folderId) {
+      conditions.push(eq(messages.folderId, request.query.folderId));
     } else {
-      let folderId = request.query.folderId;
-      if (!folderId) {
-        const allFolders = await db.query.folders.findMany({
-          where: eq(folders.accountId, account.id),
-        });
-        const inbox =
-          allFolders.find((f) => f.path.toUpperCase() === 'INBOX') ?? allFolders[0];
-        if (!inbox) return [];
-        folderId = inbox.id;
-      }
-      conditions.push(eq(messages.folderId, folderId));
+      return [];
     }
 
     const list = await db.query.messages.findMany({
@@ -70,6 +240,7 @@ app.get<{ Querystring: { folderId?: string; q?: string } }>(
 
     return list.map((m) => ({
       id: m.id,
+      accountId: m.accountId,
       uid: m.uid,
       flags: m.flags,
       subject: m.subject,
@@ -85,74 +256,69 @@ app.get<{ Querystring: { folderId?: string; q?: string } }>(
   }
 );
 
-app.get<{ Params: { id: string } }>(
-  '/api/messages/:id/attachments',
-  async (request) => {
-    return db.query.attachments.findMany({
-      where: eq(attachments.messageId, request.params.id),
-    });
-  }
-);
-
 app.post<{ Params: { id: string } }>(
   '/api/messages/:id/read',
   async (request, reply) => {
-    try {
-      const flags = await markMessageAsRead(request.params.id);
-      return { flags };
-    } catch (err) {
-      return reply.code(400).send({
-        error: err instanceof Error ? err.message : 'Не удалось обновить статус',
-      });
-    }
+    const user = await requireUser(request, reply);
+    if (!user) return;
+
+    const msg = await db.query.messages.findFirst({
+      where: eq(messages.id, request.params.id),
+    });
+    if (!msg) return reply.code(404).send({ error: 'Письмо не найдено' });
+
+    const ownerAccount = await db.query.mailAccounts.findFirst({
+      where: and(eq(mailAccounts.id, msg.accountId), eq(mailAccounts.userId, user.id)),
+    });
+    if (!ownerAccount) return reply.code(403).send({ error: 'Доступ запрещён' });
+
+    const flags = await markMessageAsRead(msg.id);
+    return { flags };
   }
 );
 
 app.post('/api/messages/send', async (request, reply) => {
-  const account = await db.query.mailAccounts.findFirst();
-  if (!account) {
-    return reply.code(404).send({ error: 'Почтовый аккаунт не настроен' });
-  }
+  const user = await requireUser(request, reply);
+  if (!user) return;
 
   const parsed = sendMailSchema.safeParse(request.body);
   if (!parsed.success) {
-    return reply.code(400).send({
-      error: parsed.error.issues[0]?.message ?? 'Некорректные данные письма',
-    });
+    return reply.code(400).send({ error: parsed.error.issues[0]?.message });
   }
 
-  try {
-    const result = await sendEmail({
-      accountId: account.id,
-      ...parsed.data,
-    });
-    return result;
-  } catch (err) {
-    app.log.error(err);
-    return reply.code(500).send({
-      error: err instanceof Error ? err.message : 'Не удалось отправить письмо',
-    });
+  const ownerAccount = await db.query.mailAccounts.findFirst({
+    where: and(
+      eq(mailAccounts.id, parsed.data.accountId),
+      eq(mailAccounts.userId, user.id)
+    ),
+  });
+  if (!ownerAccount) {
+    return reply.code(403).send({ error: 'Аккаунт не принадлежит пользователю' });
   }
+
+  const result = await sendEmail(parsed.data);
+  return result;
 });
 
-app.post('/api/sync', async (_request, reply) => {
-  const account = await db.query.mailAccounts.findFirst();
-  if (!account) {
-    return reply.code(404).send({ error: 'Почтовый аккаунт не настроен' });
-  }
+app.post('/api/sync', async (request, reply) => {
+  const user = await requireUser(request, reply);
+  if (!user) return;
 
-  return syncAccount(account.id);
+  const accounts = await db.query.mailAccounts.findMany({
+    where: eq(mailAccounts.userId, user.id),
+  });
+
+  let syncedMessages = 0;
+  for (const acc of accounts) {
+    const res = await syncAccount(acc.id);
+    syncedMessages += res.syncedMessages;
+  }
+  return { syncedMessages };
 });
 
 const start = async () => {
   try {
-    const accountId = await ensureDefaultAccount();
-    if (accountId) {
-      app.log.info('Запуск первичной синхронизации почтового ящика...');
-      const res = await syncAccount(accountId);
-      app.log.info(`Синхронизировано новых писем: ${res.syncedMessages}`);
-    }
-
+    await ensureDefaultAccount();
     await app.listen({ port: 3001, host: '127.0.0.1' });
   } catch (err) {
     app.log.error(err);

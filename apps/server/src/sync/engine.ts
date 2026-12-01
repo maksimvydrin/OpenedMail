@@ -1,3 +1,4 @@
+import { assertSafeMailHost } from '../security/ssrf.js';
 import { and, eq } from 'drizzle-orm';
 import { ImapFlow } from 'imapflow';
 import { parseMimeEmail } from '@openedmail/mime-pipeline';
@@ -17,7 +18,7 @@ export async function syncAccount(accountId: string): Promise<{ syncedMessages: 
   }
 
   const password = decryptSecret(account.encryptedSecret);
-
+  await assertSafeMailHost(account.imapHost);
   const client = new ImapFlow({
     host: account.imapHost,
     port: account.imapPort,
