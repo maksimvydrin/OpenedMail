@@ -28,7 +28,7 @@ export function sanitizeEmailHtml(
     allowedAttributes: {
       '*': ['style', 'class', 'align', 'valign', 'width', 'height', 'bgcolor'],
       a: ['href', 'name', 'target', 'rel'],
-      img: ['src', 'alt', 'title', 'width', 'height'],
+      img: ['src', 'alt', 'title', 'width', 'height', 'data-blocked-src'],
     },
     allowedSchemes: ['http', 'https', 'mailto', 'cid', 'data'],
     allowedSchemesByTag: {
