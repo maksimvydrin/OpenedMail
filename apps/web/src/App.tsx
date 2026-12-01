@@ -5,9 +5,12 @@ import {
   Inbox,
   Mail,
   Paperclip,
+  PenSquare,
   RefreshCw,
+  Search,
   Send,
   ShieldAlert,
+  X,
 } from 'lucide-react';
 import { SafeEmailFrame } from './components/SafeEmailFrame.js';
 
@@ -68,10 +71,18 @@ export function App() {
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MailMessage[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [unblockedIds, setUnblockedIds] = useState<Record<string, boolean>>({});
+
+  // Состояние модального окна отправки письма
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [to, setTo] = useState('');
+  const [subject, setSubject] = useState('');
+  const [bodyText, setBodyText] = useState('');
+  const [sending, setSending] = useState(false);
 
   const loadFolders = async () => {
     const res = await fetch('/api/folders');
@@ -84,13 +95,20 @@ export function App() {
     }
   };
 
-  const loadMessages = async (folderId?: string | null) => {
+  const loadMessages = async (folderId?: string | null, q?: string) => {
     setLoading(true);
     setError(null);
     try {
-      const url = folderId
-        ? `/api/messages?folderId=${encodeURIComponent(folderId)}`
-        : '/api/messages';
+      const params = new URLSearchParams();
+      if (q && q.trim()) {
+        params.set('q', q.trim());
+      } else if (folderId) {
+        params.set('folderId', folderId);
+      }
+
+      const queryString = params.toString();
+      const url = queryString ? `/api/messages?${queryString}` : '/api/messages';
+
       const res = await fetch(url);
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
@@ -106,6 +124,20 @@ export function App() {
     }
   };
 
+  const handleSelectMessage = async (msg: MailMessage) => {
+    setSelectedId(msg.id);
+    if (!msg.flags.includes('\\Seen')) {
+      setMessages((prev) =>
+        prev.map((item) =>
+          item.id === msg.id
+            ? { ...item, flags: [...item.flags, '\\Seen'] }
+            : item
+        )
+      );
+      await fetch(`/api/messages/${msg.id}/read`, { method: 'POST' }).catch(() => {});
+    }
+  };
+
   const handleSync = async () => {
     setSyncing(true);
     setError(null);
@@ -113,11 +145,37 @@ export function App() {
       const res = await fetch('/api/sync', { method: 'POST' });
       if (!res.ok) throw new Error('Ошибка синхронизации');
       await loadFolders();
-      await loadMessages(selectedFolderId);
+      await loadMessages(selectedFolderId, searchQuery);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка синхронизации');
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSending(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/messages/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ to, subject, text: bodyText }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error ?? 'Ошибка отправки письма');
+      }
+      setComposerOpen(false);
+      setTo('');
+      setSubject('');
+      setBodyText('');
+      await loadMessages(selectedFolderId, searchQuery);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка отправки письма');
+    } finally {
+      setSending(false);
     }
   };
 
@@ -126,18 +184,34 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void loadMessages(selectedFolderId);
-  }, [selectedFolderId]);
+    const timer = setTimeout(() => {
+      void loadMessages(selectedFolderId, searchQuery);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [selectedFolderId, searchQuery]);
 
   const selected = messages.find((m) => m.id === selectedId) ?? null;
   const imagesAllowed = selected ? Boolean(unblockedIds[selected.id]) : false;
 
   return (
     <div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-zinc-800 px-4">
+      {/* Верхняя панель */}
+      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-zinc-800 px-4">
         <div className="flex items-center gap-2.5 font-semibold tracking-tight">
           <Mail className="h-5 w-5 text-indigo-400" />
           <span>OpenedMail</span>
+        </div>
+
+        {/* Строка поиска */}
+        <div className="relative max-w-md flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Поиск по письмам..."
+            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pr-3 pl-9 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+          />
         </div>
 
         <button
@@ -158,17 +232,28 @@ export function App() {
 
       <div className="flex min-h-0 flex-1">
         {/* Панель папок */}
-        <nav className="w-52 shrink-0 overflow-y-auto border-r border-zinc-800 bg-zinc-950 p-2">
+        <nav className="w-52 shrink-0 overflow-y-auto border-r border-zinc-800 bg-zinc-950 p-3">
+          <button
+            onClick={() => setComposerOpen(true)}
+            className="mb-4 flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white transition hover:bg-indigo-500"
+          >
+            <PenSquare className="h-4 w-4" />
+            <span>Написать</span>
+          </button>
+
           <ul className="space-y-1">
             {folders.map((folder) => {
-              const active = folder.id === selectedFolderId;
+              const active = !searchQuery.trim() && folder.id === selectedFolderId;
               const isInbox = folder.path.toUpperCase() === 'INBOX';
               const isSent = folder.specialUse === '\\Sent';
 
               return (
                 <li key={folder.id}>
                   <button
-                    onClick={() => setSelectedFolderId(folder.id)}
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSelectedFolderId(folder.id);
+                    }}
                     className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm transition ${
                       active
                         ? 'bg-zinc-800 font-medium text-white'
@@ -195,7 +280,7 @@ export function App() {
           {loading && messages.length === 0 ? (
             <div className="p-6 text-sm text-zinc-500">Загрузка писем...</div>
           ) : messages.length === 0 ? (
-            <div className="p-6 text-sm text-zinc-500">В этой папке писем нет</div>
+            <div className="p-6 text-sm text-zinc-500">Писем не найдено</div>
           ) : (
             <ul className="divide-y divide-zinc-800/70">
               {messages.map((msg) => {
@@ -205,7 +290,7 @@ export function App() {
                 return (
                   <li key={msg.id}>
                     <button
-                      onClick={() => setSelectedId(msg.id)}
+                      onClick={() => void handleSelectMessage(msg)}
                       className={`w-full px-4 py-3.5 text-left transition ${
                         isSelected ? 'bg-zinc-900' : 'hover:bg-zinc-900/50'
                       }`}
@@ -226,6 +311,9 @@ export function App() {
                       </div>
 
                       <div className="mt-1 flex items-center gap-1.5">
+                        {isUnread && (
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-indigo-500" />
+                        )}
                         <span
                           className={`truncate text-sm ${
                             isUnread ? 'text-zinc-100' : 'text-zinc-400'
@@ -318,6 +406,71 @@ export function App() {
           )}
         </main>
       </div>
+
+      {/* Модальное окно отправки письма */}
+      {composerOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <form
+            onSubmit={(e) => void handleSend(e)}
+            className="w-full max-w-xl rounded-xl border border-zinc-800 bg-zinc-900 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
+              <h2 className="text-sm font-semibold text-white">Новое письмо</h2>
+              <button
+                type="button"
+                onClick={() => setComposerOpen(false)}
+                className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 p-4">
+              <input
+                type="email"
+                required
+                value={to}
+                onChange={(e) => setTo(e.target.value)}
+                placeholder="Кому (email)"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+              />
+              <input
+                type="text"
+                value={subject}
+                onChange={(e) => setSubject(e.target.value)}
+                placeholder="Тема"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+              />
+              <textarea
+                required
+                rows={8}
+                value={bodyText}
+                onChange={(e) => setBodyText(e.target.value)}
+                placeholder="Текст сообщения..."
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3">
+              <button
+                type="button"
+                onClick={() => setComposerOpen(false)}
+                className="rounded-lg border border-zinc-800 px-3 py-1.5 text-sm text-zinc-300 hover:bg-zinc-800"
+              >
+                Отмена
+              </button>
+              <button
+                type="submit"
+                disabled={sending}
+                className="flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span>{sending ? 'Отправка...' : 'Отправить'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
