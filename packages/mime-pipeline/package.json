@@ -1,0 +1,21 @@
+{
+  "name": "@openedmail/mime-pipeline",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "mailparser": "^3.7.2",
+    "sanitize-html": "^2.14.0"
+  },
+  "devDependencies": {
+    "@types/mailparser": "^3.4.4",
+    "@types/sanitize-html": "^2.13.0"
+  }
+}
