@@ -17,9 +17,20 @@ export interface MailMessage {
   hasAttachments: boolean;
 }
 
+export interface MessageAttachment {
+  id: number;
+  filename: string | null;
+  contentType: string;
+  size: number;
+  contentDisposition: string;
+  isCached: boolean;
+  canDownload: boolean;
+}
+
 export interface MessageBody {
   id: string;
   text: string | null;
   safeHtml: string | null;
   hasBlockedImages: boolean;
+  attachments: MessageAttachment[];
 }

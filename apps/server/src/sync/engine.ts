@@ -2,7 +2,13 @@ import { and, asc, eq } from 'drizzle-orm';
 import type { ImapFlow } from 'imapflow';
 import { parseMimeEmail } from '@openedmail/mime-pipeline';
 import { db } from '../db/index.js';
-import { attachments, folders, mailAccounts, messages } from '../db/schema.js';
+import {
+  ATTACHMENT_CACHE_LIMIT,
+  attachments,
+  folders,
+  mailAccounts,
+  messages,
+} from '../db/schema.js';
 import { decryptSecret } from '../security/crypto.js';
 import { createSafeImapClient } from '../mail/imap.js';
 
@@ -328,6 +334,8 @@ async function storeMessage(
         size: att.size,
         contentId: att.contentId,
         contentDisposition: att.contentDisposition,
+        // Кешируем только небольшие вложения, чтобы не раздувать БД.
+        data: att.content.length <= ATTACHMENT_CACHE_LIMIT ? att.content : null,
       }))
     );
   }

@@ -1,6 +1,6 @@
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
-import { and, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
@@ -11,8 +11,17 @@ import {
   verifyPassword,
 } from './auth/service.js';
 import { db } from './db/index.js';
-import { folders, mailAccounts, messages, sessions, users } from './db/schema.js';
+import {
+  ATTACHMENT_CACHE_LIMIT,
+  attachments,
+  folders,
+  mailAccounts,
+  messages,
+  sessions,
+  users,
+} from './db/schema.js';
 import { markMessageAsRead, sendEmail } from './mail/actions.js';
+import { AttachmentTooLargeError, loadAttachmentForUser } from './mail/attachments.js';
 import { createSafeImapClient } from './mail/imap.js';
 import { encryptSecret } from './security/crypto.js';
 import { assertSafeMailHost } from './security/ssrf.js';
@@ -64,6 +73,22 @@ const sendMailSchema = z.object({
   subject: z.string().max(500).default(''),
   text: z.string().min(1, 'Текст письма не может быть пустым').max(500_000),
 });
+
+function buildAttachmentDisposition(filename: string | null): string {
+  const rawName = (filename ?? 'attachment').replace(/[\r\n]/g, ' ').trim() || 'attachment';
+  const name = Array.from(rawName).slice(0, 255).join('');
+  const asciiName = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\/]/g, '_');
+  const encodedName = encodeURIComponent(name).replace(
+    /['()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `attachment; filename="${asciiName}"; filename*=UTF-8''${encodedName}`;
+}
+
+function safeContentType(value: string): string {
+  const contentType = value.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim();
+  return contentType.includes('/') ? contentType : 'application/octet-stream';
+}
 
 async function requireUser(request: FastifyRequest, reply: FastifyReply) {
   const user = await getAuthenticatedUser(request);
@@ -362,7 +387,55 @@ app.get<{ Params: { id: string } }>('/api/messages/:id', async (request, reply) 
     .where(and(eq(messages.id, request.params.id), eq(mailAccounts.userId, user.id)));
 
   if (!msg) return reply.code(404).send({ error: 'Письмо не найдено' });
-  return msg;
+
+  const attachmentList = await db
+    .select({
+      id: attachments.id,
+      filename: attachments.filename,
+      contentType: attachments.contentType,
+      size: attachments.size,
+      contentDisposition: attachments.contentDisposition,
+      isCached: sql<boolean>`${attachments.data} is not null`,
+    })
+    .from(attachments)
+    .where(eq(attachments.messageId, msg.id))
+    .orderBy(asc(attachments.id));
+
+  return {
+    ...msg,
+    attachments: attachmentList.map((attachment) => ({
+      ...attachment,
+      canDownload: attachment.isCached || attachment.size <= ATTACHMENT_CACHE_LIMIT,
+    })),
+  };
+});
+
+// Скачивание вложения с проверкой, что письмо принадлежит текущему пользователю
+app.get<{ Params: { id: string } }>('/api/attachments/:id', async (request, reply) => {
+  const user = await requireUser(request, reply);
+  if (!user) return;
+
+  const parsedId = z.coerce.number().int().positive().safeParse(request.params.id);
+  if (!parsedId.success) {
+    return reply.code(400).send({ error: 'Некорректный идентификатор вложения' });
+  }
+
+  try {
+    const attachment = await loadAttachmentForUser(parsedId.data, user.id);
+    if (!attachment) return reply.code(404).send({ error: 'Вложение не найдено' });
+
+    reply.header('Content-Type', safeContentType(attachment.contentType));
+    reply.header('Content-Disposition', buildAttachmentDisposition(attachment.filename));
+    reply.header('Content-Length', attachment.data.length);
+    reply.header('Cache-Control', 'private, no-store');
+    return reply.send(attachment.data);
+  } catch (err) {
+    if (err instanceof AttachmentTooLargeError) {
+      return reply.code(413).send({ error: 'Вложение слишком большое для скачивания' });
+    }
+    app.log.error(err);
+    return reply.code(502).send({ error: 'Не удалось загрузить вложение с почтового сервера' });
+  }
 });
 
 // Догрузка более старой истории папки с IMAP в кеш

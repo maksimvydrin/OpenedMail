@@ -1,6 +1,7 @@
 import {
   bigint,
   boolean,
+  customType,
   index,
   integer,
   jsonb,
@@ -11,6 +12,13 @@ import {
   uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
+
+// В drizzle-orm 0.39 ещё нет встроенного pg-типа bytea.
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return 'bytea';
+  },
+});
 
 export interface StoredAddress {
   name: string;
@@ -108,14 +116,22 @@ export const messages = pgTable(
   ]
 );
 
-export const attachments = pgTable('attachments', {
-  id: serial('id').primaryKey(),
-  messageId: uuid('message_id')
-    .notNull()
-    .references(() => messages.id, { onDelete: 'cascade' }),
-  filename: text('filename'),
-  contentType: text('content_type').notNull(),
-  size: integer('size').notNull(),
-  contentId: text('content_id'),
-  contentDisposition: text('content_disposition').notNull().default('attachment'),
-});
+export const attachments = pgTable(
+  'attachments',
+  {
+    id: serial('id').primaryKey(),
+    messageId: uuid('message_id')
+      .notNull()
+      .references(() => messages.id, { onDelete: 'cascade' }),
+    filename: text('filename'),
+    contentType: text('content_type').notNull(),
+    size: integer('size').notNull(),
+    contentId: text('content_id'),
+    contentDisposition: text('content_disposition').notNull().default('attachment'),
+    // Байты вложения. NULL — ещё не скачаны (или превысили лимит кеша).
+    data: bytea('data'),
+  },
+  (table) => [index('attachments_message_id_idx').on(table.messageId)]
+);
+
+export const ATTACHMENT_CACHE_LIMIT = 10 * 1024 * 1024;

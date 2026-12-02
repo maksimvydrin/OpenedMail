@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Download,
   Folder,
   Image as ImageIcon,
   Inbox,
   Layers,
+  Loader2,
   LogOut,
   Mail,
   Paperclip,
@@ -18,7 +20,12 @@ import {
 import { AddAccountModal } from './components/AddAccountModal.js';
 import { AuthScreen } from './components/AuthScreen.js';
 import { SafeEmailFrame } from './components/SafeEmailFrame.js';
-import type { EmailAddress, MailMessage, MessageBody } from './components/types.js';
+import type {
+  EmailAddress,
+  MailMessage,
+  MessageAttachment,
+  MessageBody,
+} from './components/types.js';
 
 interface UserInfo {
   id: string;
@@ -60,6 +67,12 @@ function formatDate(iso: string | null): string {
   });
 }
 
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} Б`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+}
+
 function getFolderLabel(folder: MailFolder): string {
   if (folder.path.toUpperCase() === 'INBOX') return 'Входящие';
   if (folder.specialUse === '\\Sent') return 'Отправленные';
@@ -91,11 +104,12 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [unblockedIds, setUnblockedIds] = useState<Record<string, boolean>>({});
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [downloadingAttachmentId, setDownloadingAttachmentId] = useState<number | null>(null);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
 
   const readingPaneRef = useRef<HTMLElement>(null);
   const listedOnceRef = useRef(false);
   const sentinelRef = useRef<HTMLDivElement>(null);
-  const currentViewRef = useRef<{ folderId: string | null }>({ folderId: null });
 
   // Модалки
   const [addAccountOpen, setAddAccountOpen] = useState(false);
@@ -166,7 +180,7 @@ export function App() {
       const data: MessagesResponse = await res.json();
       setMessages(data.messages);
       setHasMore(data.hasMore);
-      currentViewRef.current = { folderId: selectedFolderId };
+      listedOnceRef.current = true;
       const stillPresent =
         keepSelection && data.messages.some((m) => m.id === selectedId)
           ? selectedId
@@ -217,6 +231,7 @@ export function App() {
   // Сбрасываем прокрутку панели чтения при смене письма
   useEffect(() => {
     readingPaneRef.current?.scrollTo({ top: 0 });
+    setAttachmentError(null);
   }, [selectedId]);
 
   // Лениво догружаем тело выбранного письма
@@ -295,20 +310,6 @@ export function App() {
     }
   };
 
-  useEffect(() => {
-    if (user) {
-      void loadWorkspace();
-    }
-  }, [user]);
-
-  useEffect(() => {
-    if (!user) return;
-    const timer = setTimeout(() => {
-      void loadMessages();
-    }, 200);
-    return () => clearTimeout(timer);
-  }, [user, unifiedMode, selectedFolderId, searchQuery]);
-
   const handleSelectMessage = async (msg: MailMessage) => {
     setSelectedId(msg.id);
     if (!msg.flags.includes('\\Seen')) {
@@ -318,6 +319,52 @@ export function App() {
         )
       );
       await fetch(`/api/messages/${msg.id}/read`, { method: 'POST' }).catch(() => {});
+    }
+  };
+
+  const handleDownloadAttachment = async (attachment: MessageAttachment) => {
+    setAttachmentError(null);
+    setDownloadingAttachmentId(attachment.id);
+    try {
+      const res = await fetch(`/api/attachments/${attachment.id}`);
+      if (!res.ok) {
+        const data: { error?: string } = await res.json().catch(() => ({}));
+        throw new Error(data.error ?? `Не удалось скачать вложение (${res.status})`);
+      }
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = attachment.filename || 'attachment';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      // Даём браузеру время начать скачивание перед освобождением blob-URL
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+      // Байты уже сохранены на сервере — обновляем признак кеша без перезагрузки
+      if (selectedId) {
+        setBodies((prev) => {
+          const current = prev[selectedId];
+          if (!current) return prev;
+          return {
+            ...prev,
+            [selectedId]: {
+              ...current,
+              attachments: current.attachments.map((item) =>
+                item.id === attachment.id ? { ...item, isCached: true } : item
+              ),
+            },
+          };
+        });
+      }
+    } catch (err) {
+      setAttachmentError(
+        err instanceof Error ? err.message : 'Не удалось скачать вложение'
+      );
+    } finally {
+      setDownloadingAttachmentId(null);
     }
   };
 
@@ -679,12 +726,78 @@ export function App() {
                 <div className="p-6 text-sm text-zinc-500">
                   {bodyLoading ? 'Загрузка письма...' : 'Не удалось загрузить письмо'}
                 </div>
-              ) : body.safeHtml ? (
-                <SafeEmailFrame html={body.safeHtml} showImages={imagesAllowed} />
               ) : (
-                <pre className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-900 p-4 font-sans text-sm text-zinc-200">
-                  {body.text ?? '(Пустое письмо)'}
-                </pre>
+                <>
+                  {body.safeHtml ? (
+                    <SafeEmailFrame html={body.safeHtml} showImages={imagesAllowed} />
+                  ) : (
+                    <pre className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-900 p-4 font-sans text-sm text-zinc-200">
+                      {body.text ?? '(Пустое письмо)'}
+                    </pre>
+                  )}
+
+                  {body.attachments.length > 0 && (
+                    <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+                      <h2 className="mb-3 flex items-center gap-2 text-sm font-medium text-zinc-200">
+                        <Paperclip className="h-4 w-4 text-zinc-400" />
+                        <span>Вложения ({body.attachments.length})</span>
+                      </h2>
+                      {attachmentError && (
+                        <div className="mb-3 rounded-md border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-200">
+                          {attachmentError}
+                        </div>
+                      )}
+                      <ul className="space-y-2">
+                        {body.attachments.map((attachment) => (
+                          <li
+                            key={attachment.id}
+                            className="flex items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate text-sm text-zinc-200">
+                                {attachment.filename || 'Без имени'}
+                              </div>
+                              <div className="text-xs text-zinc-500">
+                                {formatFileSize(attachment.size)}
+                              </div>
+                            </div>
+                            {attachment.canDownload ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleDownloadAttachment(attachment)}
+                                disabled={downloadingAttachmentId === attachment.id}
+                                title={
+                                  attachment.isCached
+                                    ? undefined
+                                    : 'Будет загружено с почтового сервера'
+                                }
+                                className="flex shrink-0 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 transition hover:bg-zinc-700 disabled:cursor-wait disabled:opacity-60"
+                              >
+                                {downloadingAttachmentId === attachment.id ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Download className="h-3.5 w-3.5" />
+                                )}
+                                <span>
+                                  {downloadingAttachmentId === attachment.id
+                                    ? 'Загрузка...'
+                                    : 'Скачать'}
+                                </span>
+                              </button>
+                            ) : (
+                              <span
+                                className="shrink-0 text-xs text-zinc-500"
+                                title="Вложение слишком большое для скачивания"
+                              >
+                                Слишком большое
+                              </span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  )}
+                </>
               )}
             </div>
           )}

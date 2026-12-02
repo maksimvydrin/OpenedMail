@@ -34,7 +34,6 @@ services:
       # Обязателен: без него сервер не стартует. Сгенерировать:
       #   openssl rand -hex 32
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY не задан (openssl rand -hex 32)}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD не задан}
 
 volumes:
   postgres_data:
