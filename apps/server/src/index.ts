@@ -16,6 +16,10 @@ import { createImapClient } from './mail/imap.js';
 import { encryptSecret } from './security/crypto.js';
 import { assertSafeMailHost } from './security/ssrf.js';
 import { syncAccount } from './sync/engine.js';
+import { existsSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import fastifyStatic from '@fastify/static';
 
 const app = Fastify({ logger: true });
 await app.register(cookie);
@@ -331,10 +335,29 @@ app.post('/api/sync', async (request, reply) => {
   }
   return { syncedMessages };
 });
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const webDistPath = resolve(__dirname, '../../web/dist');
+
+if (existsSync(webDistPath)) {
+  await app.register(fastifyStatic, {
+    root: webDistPath,
+    prefix: '/',
+  });
+
+  app.setNotFoundHandler((request, reply) => {
+    if (request.url.startsWith('/api/')) {
+      return reply.code(404).send({ error: 'Маршрут не найден' });
+    }
+    return reply.sendFile('index.html');
+  });
+}
 
 const start = async () => {
   try {
-    await app.listen({ port: 3001, host: '127.0.0.1' });
+    await app.listen({
+      port: Number(process.env.PORT) || 3001,
+      host: process.env.HOST || '127.0.0.1',
+    });
   } catch (err) {
     app.log.error(err);
     process.exit(1);
