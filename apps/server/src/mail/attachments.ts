@@ -22,7 +22,7 @@ export class AttachmentTooLargeError extends Error {
 export interface LoadedAttachment {
   filename: string | null;
   contentType: string;
-  data: Buffer;
+  data: Uint8Array;
 }
 
 interface AttachmentRecord {
@@ -31,7 +31,7 @@ interface AttachmentRecord {
   contentType: string;
   size: number;
   contentId: string | null;
-  data: Buffer | null;
+  data: Uint8Array | Buffer | null;
   messageUid: number;
   messageUidValidity: number;
   folderPath: string;
@@ -151,18 +151,19 @@ export async function loadAttachmentForUser(
     .where(and(eq(attachments.id, attachmentId), eq(mailAccounts.userId, userId)));
 
   if (!record) return null;
-  if (record.data) {
+  const cachedData = record.data as Uint8Array | Buffer | null;
+  if (cachedData) {
     return {
       filename: record.filename,
       contentType: record.contentType,
-      data: record.data,
+      data: cachedData,
     };
   }
   if (record.size > ATTACHMENT_CACHE_LIMIT) {
     throw new AttachmentTooLargeError();
   }
 
-  const client = await connectAttachmentClient(record);
+  const client = await connectAttachmentClient(record as AttachmentRecord);
   try {
     const lock = await client.getMailboxLock(record.folderPath);
     try {

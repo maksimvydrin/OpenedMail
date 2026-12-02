@@ -21,7 +21,7 @@ RUN pnpm --filter @openedmail/server build
 FROM base AS runner
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0
-ENV PORT=3001
+ENV PORT=8080
 
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=deps /app/apps/server/node_modules ./apps/server/node_modules
@@ -33,5 +33,5 @@ COPY --from=builder /app/apps/server/drizzle.config.ts ./apps/server/
 COPY --from=builder /app/apps/server/src/db/schema.ts ./apps/server/src/db/
 COPY --from=builder /app/apps/web/dist ./apps/web/dist
 
-EXPOSE 3001
+EXPOSE 8080
 CMD ["sh", "-c", "pnpm --filter @openedmail/server db:push && node apps/server/dist/index.js"]
