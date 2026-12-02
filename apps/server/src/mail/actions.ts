@@ -1,11 +1,11 @@
-import { assertSafeMailHost } from '../security/ssrf.js';
 import { eq } from 'drizzle-orm';
-import { ImapFlow } from 'imapflow';
-import nodemailer from 'nodemailer';
+import type { ImapFlow } from 'imapflow';
 import { db } from '../db/index.js';
 import { folders, mailAccounts, messages } from '../db/schema.js';
 import { decryptSecret } from '../security/crypto.js';
 import { syncAccount } from '../sync/engine.js';
+import { createSafeImapClient } from './imap.js';
+import { createSafeSmtpTransport } from './transport.js';
 
 export interface SendMailInput {
   accountId: string;
@@ -24,8 +24,7 @@ export async function sendEmail(input: SendMailInput): Promise<{ messageId: stri
   }
 
   const password = decryptSecret(account.encryptedSecret);
-  await assertSafeMailHost(account.smtpHost);
-  const transporter = nodemailer.createTransport({
+  const transporter = await createSafeSmtpTransport({
     host: account.smtpHost,
     port: account.smtpPort,
     secure: account.smtpSecure,
@@ -78,14 +77,12 @@ export async function markMessageAsRead(messageId: string): Promise<string[]> {
   });
 
   if (account && folder) {
-    await assertSafeMailHost(account.imapHost);
     const password = decryptSecret(account.encryptedSecret);
-    const client = new ImapFlow({
+    const client = await createSafeImapClient({
       host: account.imapHost,
       port: account.imapPort,
       secure: account.imapSecure,
       auth: { user: account.emailAddress, pass: password },
-      logger: false,
     });
 
     try {

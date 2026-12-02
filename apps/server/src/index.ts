@@ -1,4 +1,5 @@
 import cookie from '@fastify/cookie';
+import rateLimit from '@fastify/rate-limit';
 import { and, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -12,7 +13,7 @@ import {
 import { db } from './db/index.js';
 import { folders, mailAccounts, messages, sessions, users } from './db/schema.js';
 import { markMessageAsRead, sendEmail } from './mail/actions.js';
-import { createImapClient } from './mail/imap.js';
+import { createSafeImapClient } from './mail/imap.js';
 import { encryptSecret } from './security/crypto.js';
 import { assertSafeMailHost } from './security/ssrf.js';
 import { syncAccount } from './sync/engine.js';
@@ -21,29 +22,42 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fastifyStatic from '@fastify/static';
 
-const app = Fastify({ logger: true });
+const isProduction = process.env.NODE_ENV === 'production';
+
+const app = Fastify({
+  logger: true,
+  // Защита от DNS rebinding: dev-сервер Vite проксирует API с хоста 127.0.0.1
+  trustProxy: false,
+});
 await app.register(cookie);
+await app.register(rateLimit, {
+  global: false,
+  // По умолчанию считаем по IP клиента
+  max: 20,
+  timeWindow: '1 minute',
+});
 
 const authSchema = z.object({
   email: z.string().email('Некорректный email'),
-  password: z.string().min(6, 'Пароль должен быть не короче 6 символов'),
+  password: z.string().min(8, 'Пароль должен быть не короче 8 символов').max(200),
 });
 
 const addAccountSchema = z.object({
-  emailAddress: z.string().email('Некорректный email ящика'),
+  emailAddress: z.string().email('Некорректный email ящика').max(320),
   displayName: z.string().max(100).optional(),
-  imapHost: z.string().min(3),
-  imapPort: z.number().int().min(1).max(65535).default(993),
-  smtpHost: z.string().min(3),
-  smtpPort: z.number().int().min(1).max(65535).default(465),
+  imapHost: z.string().min(3).max(255),
+  // Порт без шифрования превращает сервер в сканер сети — только IMAPS/SMTPS
+  imapPort: z.literal(993, { errorMap: () => ({ message: 'IMAP поддерживается только через 993 (IMAPS)' }) }).default(993),
+  smtpHost: z.string().min(3).max(255),
+  smtpPort: z.literal(465, { errorMap: () => ({ message: 'SMTP поддерживается только через 465 (SMTPS)' }) }).default(465),
   password: z.string().min(1, 'Введите пароль приложения'),
 });
 
 const sendMailSchema = z.object({
   accountId: z.string().uuid(),
-  to: z.string().email('Некорректный email получателя'),
+  to: z.string().email('Некорректный email получателя').max(320),
   subject: z.string().max(500).default(''),
-  text: z.string().min(1, 'Текст письма не может быть пустым'),
+  text: z.string().min(1, 'Текст письма не может быть пустым').max(500_000),
 });
 
 async function requireUser(request: FastifyRequest, reply: FastifyReply) {
@@ -55,6 +69,17 @@ async function requireUser(request: FastifyRequest, reply: FastifyReply) {
   return user;
 }
 
+app.addHook('onSend', async (_request, reply, payload) => {
+  reply.header('X-Content-Type-Options', 'nosniff');
+  reply.header('X-Frame-Options', 'DENY');
+  reply.header('Referrer-Policy', 'no-referrer');
+  reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (isProduction) {
+    reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  return payload;
+});
+
 app.get('/health', async () => ({ status: 'ok' }));
 
 // --- Авторизация ---
@@ -63,7 +88,10 @@ app.get('/api/auth/me', async (request) => {
   return user ? { id: user.id, email: user.email } : null;
 });
 
-app.post('/api/auth/register', async (request, reply) => {
+app.post(
+  '/api/auth/register',
+  { config: { rateLimit: { max: 5, timeWindow: '10 minutes' } } },
+  async (request, reply) => {
   const parsed = authSchema.safeParse(request.body);
   if (!parsed.success) {
     return reply.code(400).send({ error: parsed.error.issues[0]?.message });
@@ -80,9 +108,18 @@ app.post('/api/auth/register', async (request, reply) => {
 
   await createSession(created!.id, reply);
   return { id: created!.id, email: created!.email };
-});
+  }
+);
 
-app.post('/api/auth/login', async (request, reply) => {
+app.post(
+  '/api/auth/login',
+  {
+    config: {
+      // Сбрасываем счётчик только при успешном входе, иначе перебор пароля
+      rateLimit: { max: 10, timeWindow: '1 minute', skipSuccessfulRequests: true },
+    },
+  },
+  async (request, reply) => {
   const parsed = authSchema.safeParse(request.body);
   if (!parsed.success) {
     return reply.code(400).send({ error: parsed.error.issues[0]?.message });
@@ -96,7 +133,8 @@ app.post('/api/auth/login', async (request, reply) => {
 
   await createSession(user.id, reply);
   return { id: user.id, email: user.email };
-});
+  }
+);
 
 app.post('/api/auth/logout', async (request, reply) => {
   const sid = request.cookies?.[SESSION_COOKIE_NAME];
@@ -120,8 +158,6 @@ app.get('/api/accounts', async (request, reply) => {
     id: a.id,
     emailAddress: a.emailAddress,
     displayName: a.displayName,
-    imapHost: a.imapHost,
-    smtpHost: a.smtpHost,
   }));
 });
 
@@ -142,14 +178,17 @@ app.post('/api/accounts', async (request, reply) => {
     await assertSafeMailHost(data.smtpHost);
 
     // Проверяем подключение по IMAP перед сохранением
-    const probe = createImapClient({
+    const probe = await createSafeImapClient({
       host: data.imapHost,
       port: data.imapPort,
       secure: data.imapPort === 993,
       auth: { user: data.emailAddress, pass: cleanPassword },
     });
-    await probe.connect();
-    await probe.logout();
+    try {
+      await probe.connect();
+    } finally {
+      await probe.logout().catch(() => {});
+    }
   } catch (err: unknown) {
     const isAuthError =
       typeof err === 'object' &&
@@ -192,9 +231,7 @@ app.post('/api/accounts', async (request, reply) => {
     };
   } catch (err) {
     app.log.error(err);
-    return reply.code(500).send({
-      error: err instanceof Error ? err.message : 'Ошибка при сохранении или синхронизации ящика',
-    });
+    return reply.code(500).send({ error: 'Ошибка при сохранении или синхронизации ящика' });
   }
 });
 
@@ -247,7 +284,15 @@ app.get<{ Querystring: { folderId?: string; accountId?: string; unified?: string
       if (inboxIds.length === 0) return [];
       conditions.push(inArray(messages.folderId, inboxIds));
     } else if (request.query.folderId) {
-      conditions.push(eq(messages.folderId, request.query.folderId));
+      const folderId = request.query.folderId;
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(folderId)) {
+        return reply.code(400).send({ error: 'Некорректный идентификатор папки' });
+      }
+      const ownFolder = await db.query.folders.findFirst({
+        where: and(eq(folders.id, folderId), inArray(folders.accountId, userAccountIds)),
+      });
+      if (!ownFolder) return reply.code(403).send({ error: 'Доступ запрещён' });
+      conditions.push(eq(messages.folderId, folderId));
     } else {
       return [];
     }
@@ -282,6 +327,9 @@ app.post<{ Params: { id: string } }>(
     const user = await requireUser(request, reply);
     if (!user) return;
 
+    if (!z.string().uuid().safeParse(request.params.id).success) {
+      return reply.code(400).send({ error: 'Некорректный идентификатор письма' });
+    }
     const msg = await db.query.messages.findFirst({
       where: eq(messages.id, request.params.id),
     });
@@ -316,8 +364,12 @@ app.post('/api/messages/send', async (request, reply) => {
     return reply.code(403).send({ error: 'Аккаунт не принадлежит пользователю' });
   }
 
-  const result = await sendEmail(parsed.data);
-  return result;
+  try {
+    return await sendEmail(parsed.data);
+  } catch (err) {
+    app.log.error(err);
+    return reply.code(502).send({ error: 'Не удалось отправить письмо' });
+  }
 });
 
 app.post('/api/sync', async (request, reply) => {
@@ -330,8 +382,12 @@ app.post('/api/sync', async (request, reply) => {
 
   let syncedMessages = 0;
   for (const acc of accounts) {
-    const res = await syncAccount(acc.id);
-    syncedMessages += res.syncedMessages;
+    try {
+      const res = await syncAccount(acc.id);
+      syncedMessages += res.syncedMessages;
+    } catch (err) {
+      app.log.error({ err, accountId: acc.id }, 'sync failed');
+    }
   }
   return { syncedMessages };
 });

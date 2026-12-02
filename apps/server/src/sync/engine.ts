@@ -1,10 +1,10 @@
-import { assertSafeMailHost } from '../security/ssrf.js';
 import { and, eq } from 'drizzle-orm';
-import { ImapFlow } from 'imapflow';
+import type { ImapFlow } from 'imapflow';
 import { parseMimeEmail } from '@openedmail/mime-pipeline';
 import { db } from '../db/index.js';
 import { attachments, folders, mailAccounts, messages } from '../db/schema.js';
 import { decryptSecret } from '../security/crypto.js';
+import { createSafeImapClient } from '../mail/imap.js';
 
 const INITIAL_SYNC_LIMIT = 30;
 
@@ -18,8 +18,7 @@ export async function syncAccount(accountId: string): Promise<{ syncedMessages: 
   }
 
   const password = decryptSecret(account.encryptedSecret);
-  await assertSafeMailHost(account.imapHost);
-  const client = new ImapFlow({
+  const client = await createSafeImapClient({
     host: account.imapHost,
     port: account.imapPort,
     secure: account.imapSecure,
@@ -27,7 +26,6 @@ export async function syncAccount(accountId: string): Promise<{ syncedMessages: 
       user: account.emailAddress,
       pass: password,
     },
-    logger: false,
   });
 
   await client.connect();

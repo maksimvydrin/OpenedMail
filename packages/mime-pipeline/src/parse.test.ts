@@ -60,7 +60,41 @@ describe('parseMimeEmail', () => {
     expect(result.safeHtml).not.toContain('<script>');
     expect(result.safeHtml).toContain('rel="noopener noreferrer"');
     expect(result.safeHtml).toContain('target="_blank"');
-    expect(result.safeHtml).not.toContain('src="https://tracker.test/pixel.png"');
+    expect(result.safeHtml).not.toMatch(/\ssrc="https:\/\/tracker\.test/);
+    expect(result.safeHtml).toContain('data-blocked-src="https://tracker.test/pixel.png"');
     expect(result.hasBlockedImages).toBe(true);
+  });
+});
+describe('sanitizeEmailHtml', () => {
+  it('не позволяет выйти из атрибута через кавычку в href', async () => {
+    const { sanitizeEmailHtml } = await import('./sanitize.js');
+    const { html } = sanitizeEmailHtml(
+      `<a href="https://x.test/\" onclick=\"alert(2)">link</a>`
+    );
+
+    expect(html).not.toMatch(/[\s"']onclick=/i);
+    expect(html).toContain('rel="noopener noreferrer"');
+  });
+
+  it('не даёт собрать обработчик из хвоста src', async () => {
+    const { sanitizeEmailHtml } = await import('./sanitize.js');
+    // Кавычка приходит HTML-сущностью, после декодирования экранируется заново.
+    for (const src of ['https://x.test/a.png&#34; onerror=alert(1) x=', "https://x.test/a.png&#39; onerror=alert(1) x="]) {
+      const { html } = sanitizeEmailHtml(`<img src="${src}" />`);
+      // Единственные атрибуты — data-blocked-src и (возможно) ничего больше
+      const attrs = [...html.matchAll(/\s([a-zA-Z-]+)=/g)].map((m) => m[1]!.toLowerCase());
+      expect(attrs).toEqual(['data-blocked-src']);
+      expect(html).not.toMatch(/[\s"']onerror=/i);
+    }
+  });
+
+  it('удаляет data: картинки нерастровых форматов', async () => {
+    const { sanitizeEmailHtml } = await import('./sanitize.js');
+    const svg = 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=';
+    const png = 'data:image/png;base64,iVBORw0KGgo=';
+    const { html } = sanitizeEmailHtml(`<img src="${svg}" /><img src="${png}" />`);
+
+    expect(html).not.toContain('svg+xml');
+    expect(html).toContain('data:image/png');
   });
 });
