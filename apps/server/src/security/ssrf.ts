@@ -1,22 +1,8 @@
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { isIP, isIPv4, isIPv6 } from 'node:net';
 
-function isPrivateOrReservedIp(ip: string): boolean {
-  const normalized = ip.toLowerCase();
-
-  // IPv6 loopback, link-local, unique local, IPv4-mapped
-  if (
-    normalized === '::1' ||
-    normalized === '::' ||
-    normalized.startsWith('fe80:') ||
-    normalized.startsWith('fc') ||
-    normalized.startsWith('fd')
-  ) {
-    return true;
-  }
-
-  const v4 = normalized.startsWith('::ffff:') ? normalized.slice(7) : normalized;
-  const parts = v4.split('.').map(Number);
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
   if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
     return true;
   }
@@ -30,6 +16,42 @@ function isPrivateOrReservedIp(ip: string): boolean {
   if (a >= 224) return true;
 
   return false;
+}
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const normalized = ip.trim().toLowerCase();
+
+  if (isIPv4(normalized)) {
+    return isPrivateOrReservedIpv4(normalized);
+  }
+
+  if (isIPv6(normalized)) {
+    // IPv4-mapped IPv6 (например, ::ffff:127.0.0.1)
+    if (normalized.startsWith('::ffff:')) {
+      const mappedV4 = normalized.slice(7);
+      if (isIPv4(mappedV4)) {
+        return isPrivateOrReservedIpv4(mappedV4);
+      }
+    }
+
+    // Loopback (::1), unspecified (::), link-local (fe80::/10), unique local (fc00::/7)
+    if (
+      normalized === '::1' ||
+      normalized === '::' ||
+      normalized.startsWith('fe8') ||
+      normalized.startsWith('fe9') ||
+      normalized.startsWith('fea') ||
+      normalized.startsWith('feb') ||
+      normalized.startsWith('fc') ||
+      normalized.startsWith('fd')
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
+  return true;
 }
 
 export async function assertSafeMailHost(hostname: string): Promise<void> {

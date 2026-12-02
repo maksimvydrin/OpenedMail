@@ -3,16 +3,32 @@ import {
   Folder,
   Image as ImageIcon,
   Inbox,
+  Layers,
+  LogOut,
   Mail,
   Paperclip,
   PenSquare,
+  Plus,
   RefreshCw,
   Search,
   Send,
   ShieldAlert,
   X,
 } from 'lucide-react';
+import { AddAccountModal } from './components/AddAccountModal.js';
+import { AuthScreen } from './components/AuthScreen.js';
 import { SafeEmailFrame } from './components/SafeEmailFrame.js';
+
+interface UserInfo {
+  id: string;
+  email: string;
+}
+
+interface MailAccount {
+  id: string;
+  emailAddress: string;
+  displayName: string | null;
+}
 
 interface EmailAddress {
   name: string;
@@ -21,6 +37,7 @@ interface EmailAddress {
 
 interface MailFolder {
   id: string;
+  accountId: string;
   path: string;
   name: string;
   specialUse: string | null;
@@ -28,6 +45,7 @@ interface MailFolder {
 
 interface MailMessage {
   id: string;
+  accountId: string;
   uid: number;
   flags: string[];
   subject: string;
@@ -67,49 +85,78 @@ function getFolderLabel(folder: MailFolder): string {
 }
 
 export function App() {
+  const [user, setUser] = useState<UserInfo | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+
+  const [accounts, setAccounts] = useState<MailAccount[]>([]);
   const [folders, setFolders] = useState<MailFolder[]>([]);
+  const [unifiedMode, setUnifiedMode] = useState(true);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
+
   const [messages, setMessages] = useState<MailMessage[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [unblockedIds, setUnblockedIds] = useState<Record<string, boolean>>({});
 
-  // Состояние модального окна отправки письма
+  // Модалки
+  const [addAccountOpen, setAddAccountOpen] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
+  const [fromAccountId, setFromAccountId] = useState('');
   const [to, setTo] = useState('');
   const [subject, setSubject] = useState('');
   const [bodyText, setBodyText] = useState('');
   const [sending, setSending] = useState(false);
 
-  const loadFolders = async () => {
-    const res = await fetch('/api/folders');
-    if (!res.ok) return;
-    const data: MailFolder[] = await res.json();
-    setFolders(data);
-    if (data.length > 0 && !selectedFolderId) {
-      const inbox = data.find((f) => f.path.toUpperCase() === 'INBOX') ?? data[0]!;
-      setSelectedFolderId(inbox.id);
+  useEffect(() => {
+    void (async () => {
+      try {
+        const res = await fetch('/api/auth/me');
+        if (res.ok) {
+          const data = await res.json();
+          setUser(data);
+        }
+      } finally {
+        setAuthChecked(true);
+      }
+    })();
+  }, []);
+
+  const loadWorkspace = async () => {
+    const [accRes, fldRes] = await Promise.all([
+      fetch('/api/accounts'),
+      fetch('/api/folders'),
+    ]);
+    if (accRes.ok) {
+      const accData: MailAccount[] = await accRes.json();
+      setAccounts(accData);
+      if (accData.length > 0 && !fromAccountId) {
+        setFromAccountId(accData[0]!.id);
+      }
+    }
+    if (fldRes.ok) {
+      const fldData: MailFolder[] = await fldRes.json();
+      setFolders(fldData);
     }
   };
 
-  const loadMessages = async (folderId?: string | null, q?: string) => {
+  const loadMessages = async () => {
+    if (!user) return;
     setLoading(true);
     setError(null);
     try {
       const params = new URLSearchParams();
-      if (q && q.trim()) {
-        params.set('q', q.trim());
-      } else if (folderId) {
-        params.set('folderId', folderId);
+      if (searchQuery.trim()) {
+        params.set('q', searchQuery.trim());
+      } else if (unifiedMode) {
+        params.set('unified', 'true');
+      } else if (selectedFolderId) {
+        params.set('folderId', selectedFolderId);
       }
 
-      const queryString = params.toString();
-      const url = queryString ? `/api/messages?${queryString}` : '/api/messages';
-
-      const res = await fetch(url);
+      const res = await fetch(`/api/messages?${params.toString()}`);
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error ?? `Ошибка сервера: ${res.status}`);
@@ -124,14 +171,26 @@ export function App() {
     }
   };
 
+  useEffect(() => {
+    if (user) {
+      void loadWorkspace();
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!user) return;
+    const timer = setTimeout(() => {
+      void loadMessages();
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [user, unifiedMode, selectedFolderId, searchQuery]);
+
   const handleSelectMessage = async (msg: MailMessage) => {
     setSelectedId(msg.id);
     if (!msg.flags.includes('\\Seen')) {
       setMessages((prev) =>
         prev.map((item) =>
-          item.id === msg.id
-            ? { ...item, flags: [...item.flags, '\\Seen'] }
-            : item
+          item.id === msg.id ? { ...item, flags: [...item.flags, '\\Seen'] } : item
         )
       );
       await fetch(`/api/messages/${msg.id}/read`, { method: 'POST' }).catch(() => {});
@@ -144,8 +203,8 @@ export function App() {
     try {
       const res = await fetch('/api/sync', { method: 'POST' });
       if (!res.ok) throw new Error('Ошибка синхронизации');
-      await loadFolders();
-      await loadMessages(selectedFolderId, searchQuery);
+      await loadWorkspace();
+      await loadMessages();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка синхронизации');
     } finally {
@@ -155,13 +214,14 @@ export function App() {
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!fromAccountId) return;
     setSending(true);
     setError(null);
     try {
       const res = await fetch('/api/messages/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ to, subject, text: bodyText }),
+        body: JSON.stringify({ accountId: fromAccountId, to, subject, text: bodyText }),
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -171,7 +231,7 @@ export function App() {
       setTo('');
       setSubject('');
       setBodyText('');
-      await loadMessages(selectedFolderId, searchQuery);
+      await loadMessages();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка отправки письма');
     } finally {
@@ -179,19 +239,29 @@ export function App() {
     }
   };
 
-  useEffect(() => {
-    void loadFolders();
-  }, []);
+  const handleLogout = async () => {
+    await fetch('/api/auth/logout', { method: 'POST' });
+    setUser(null);
+    setAccounts([]);
+    setFolders([]);
+    setMessages([]);
+  };
 
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      void loadMessages(selectedFolderId, searchQuery);
-    }, 200);
-    return () => clearTimeout(timer);
-  }, [selectedFolderId, searchQuery]);
+  if (!authChecked) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-zinc-950 text-sm text-zinc-500">
+        Загрузка...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthScreen onSuccess={(u) => setUser(u)} />;
+  }
 
   const selected = messages.find((m) => m.id === selectedId) ?? null;
   const imagesAllowed = selected ? Boolean(unblockedIds[selected.id]) : false;
+  const accountMap = new Map(accounts.map((a) => [a.id, a.emailAddress]));
 
   return (
     <div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
@@ -202,26 +272,35 @@ export function App() {
           <span>OpenedMail</span>
         </div>
 
-        {/* Строка поиска */}
         <div className="relative max-w-md flex-1">
           <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-zinc-500" />
           <input
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Поиск по письмам..."
+            placeholder="Поиск по всем ящикам..."
             className="w-full rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pr-3 pl-9 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
           />
         </div>
 
-        <button
-          onClick={() => void handleSync()}
-          disabled={syncing}
-          className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
-        >
-          <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
-          <span>{syncing ? 'Синхронизация...' : 'Синхронизировать'}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => void handleSync()}
+            disabled={syncing}
+            className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
+            <span>{syncing ? 'Синхронизация...' : 'Обновить'}</span>
+          </button>
+
+          <button
+            onClick={() => void handleLogout()}
+            title={`Выйти (${user.email})`}
+            className="rounded-lg border border-zinc-800 bg-zinc-900 p-2 text-zinc-400 transition hover:bg-zinc-800 hover:text-white"
+          >
+            <LogOut className="h-4 w-4" />
+          </button>
+        </div>
       </header>
 
       {error && (
@@ -231,53 +310,106 @@ export function App() {
       )}
 
       <div className="flex min-h-0 flex-1">
-        {/* Панель папок */}
-        <nav className="w-52 shrink-0 overflow-y-auto border-r border-zinc-800 bg-zinc-950 p-3">
+        {/* Боковая панель аккаунтов и папок */}
+        <nav className="w-60 shrink-0 overflow-y-auto border-r border-zinc-800 bg-zinc-950 p-3">
           <button
             onClick={() => setComposerOpen(true)}
-            className="mb-4 flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white transition hover:bg-indigo-500"
+            disabled={accounts.length === 0}
+            className="mb-4 flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
           >
             <PenSquare className="h-4 w-4" />
             <span>Написать</span>
           </button>
 
-          <ul className="space-y-1">
-            {folders.map((folder) => {
-              const active = !searchQuery.trim() && folder.id === selectedFolderId;
-              const isInbox = folder.path.toUpperCase() === 'INBOX';
-              const isSent = folder.specialUse === '\\Sent';
+          {/* Единый входящий */}
+          <button
+            onClick={() => {
+              setSearchQuery('');
+              setUnifiedMode(true);
+              setSelectedFolderId(null);
+            }}
+            className={`mb-4 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm transition ${
+              unifiedMode && !searchQuery.trim()
+                ? 'bg-zinc-800 font-medium text-white'
+                : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+            }`}
+          >
+            <Layers className="h-4 w-4 shrink-0 text-indigo-400" />
+            <span>Единый входящий</span>
+          </button>
 
+          {/* Список подключённых ящиков */}
+          <div className="space-y-4">
+            {accounts.map((acc) => {
+              const accFolders = folders.filter((f) => f.accountId === acc.id);
               return (
-                <li key={folder.id}>
-                  <button
-                    onClick={() => {
-                      setSearchQuery('');
-                      setSelectedFolderId(folder.id);
-                    }}
-                    className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm transition ${
-                      active
-                        ? 'bg-zinc-800 font-medium text-white'
-                        : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
-                    }`}
-                  >
-                    {isInbox ? (
-                      <Inbox className="h-4 w-4 shrink-0 text-indigo-400" />
-                    ) : isSent ? (
-                      <Send className="h-4 w-4 shrink-0 text-zinc-400" />
-                    ) : (
-                      <Folder className="h-4 w-4 shrink-0 text-zinc-500" />
-                    )}
-                    <span className="truncate">{getFolderLabel(folder)}</span>
-                  </button>
-                </li>
+                <div key={acc.id}>
+                  <div className="mb-1 truncate px-2 text-xs font-semibold tracking-wider text-zinc-500 uppercase">
+                    {acc.emailAddress}
+                  </div>
+                  <ul className="space-y-0.5">
+                    {accFolders.map((folder) => {
+                      const active =
+                        !unifiedMode &&
+                        !searchQuery.trim() &&
+                        folder.id === selectedFolderId;
+                      const isInbox = folder.path.toUpperCase() === 'INBOX';
+                      const isSent = folder.specialUse === '\\Sent';
+
+                      return (
+                        <li key={folder.id}>
+                          <button
+                            onClick={() => {
+                              setSearchQuery('');
+                              setUnifiedMode(false);
+                              setSelectedFolderId(folder.id);
+                            }}
+                            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-sm transition ${
+                              active
+                                ? 'bg-zinc-800 font-medium text-white'
+                                : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+                            }`}
+                          >
+                            {isInbox ? (
+                              <Inbox className="h-4 w-4 shrink-0 text-indigo-400" />
+                            ) : isSent ? (
+                              <Send className="h-4 w-4 shrink-0 text-zinc-400" />
+                            ) : (
+                              <Folder className="h-4 w-4 shrink-0 text-zinc-500" />
+                            )}
+                            <span className="truncate">{getFolderLabel(folder)}</span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
               );
             })}
-          </ul>
+          </div>
+
+          <button
+            onClick={() => setAddAccountOpen(true)}
+            className="mt-5 flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-zinc-800 px-3 py-2 text-xs text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-200"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>Добавить ящик</span>
+          </button>
         </nav>
 
         {/* Список писем */}
         <aside className="w-96 shrink-0 overflow-y-auto border-r border-zinc-800 bg-zinc-950">
-          {loading && messages.length === 0 ? (
+          {accounts.length === 0 ? (
+            <div className="p-6 text-center text-sm text-zinc-500">
+              <p className="mb-3">У вас пока нет подключённых почтовых ящиков.</p>
+              <button
+                onClick={() => setAddAccountOpen(true)}
+                className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+              >
+                Подключить первый ящик
+              </button>
+            </div>
+          ) : loading && messages.length === 0 ? (
             <div className="p-6 text-sm text-zinc-500">Загрузка писем...</div>
           ) : messages.length === 0 ? (
             <div className="p-6 text-sm text-zinc-500">Писем не найдено</div>
@@ -325,6 +457,12 @@ export function App() {
                           <Paperclip className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
                         )}
                       </div>
+
+                      {unifiedMode && accounts.length > 1 && (
+                        <div className="mt-1 text-[11px] text-indigo-400/80">
+                          {accountMap.get(msg.accountId)}
+                        </div>
+                      )}
 
                       {msg.snippet && (
                         <p className="mt-1 line-clamp-1 text-xs text-zinc-500">
@@ -407,6 +545,17 @@ export function App() {
         </main>
       </div>
 
+      {/* Модальное окно подключения ящика */}
+      {addAccountOpen && (
+        <AddAccountModal
+          onClose={() => setAddAccountOpen(false)}
+          onAdded={() => {
+            void loadWorkspace();
+            void loadMessages();
+          }}
+        />
+      )}
+
       {/* Модальное окно отправки письма */}
       {composerOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
@@ -426,6 +575,20 @@ export function App() {
             </div>
 
             <div className="space-y-3 p-4">
+              {accounts.length > 1 && (
+                <select
+                  value={fromAccountId}
+                  onChange={(e) => setFromAccountId(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                >
+                  {accounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      От: {acc.emailAddress}
+                    </option>
+                  ))}
+                </select>
+              )}
+
               <input
                 type="email"
                 required

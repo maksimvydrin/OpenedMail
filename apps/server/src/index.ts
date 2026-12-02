@@ -1,9 +1,7 @@
 import cookie from '@fastify/cookie';
 import { and, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
-import { ImapFlow } from 'imapflow';
 import { z } from 'zod';
-import { ensureDefaultAccount } from './accounts/bootstrap.js';
 import {
   createSession,
   getAuthenticatedUser,
@@ -12,8 +10,9 @@ import {
   verifyPassword,
 } from './auth/service.js';
 import { db } from './db/index.js';
-import { attachments, folders, mailAccounts, messages, sessions, users } from './db/schema.js';
+import { folders, mailAccounts, messages, sessions, users } from './db/schema.js';
 import { markMessageAsRead, sendEmail } from './mail/actions.js';
+import { createImapClient } from './mail/imap.js';
 import { encryptSecret } from './security/crypto.js';
 import { assertSafeMailHost } from './security/ssrf.js';
 import { syncAccount } from './sync/engine.js';
@@ -132,50 +131,67 @@ app.post('/api/accounts', async (request, reply) => {
   }
 
   const data = parsed.data;
+  const cleanPassword = data.password.trim();
 
   try {
     await assertSafeMailHost(data.imapHost);
     await assertSafeMailHost(data.smtpHost);
 
     // Проверяем подключение по IMAP перед сохранением
-    const probe = new ImapFlow({
+    const probe = createImapClient({
       host: data.imapHost,
       port: data.imapPort,
       secure: data.imapPort === 993,
-      auth: { user: data.emailAddress, pass: data.password },
-      logger: false,
+      auth: { user: data.emailAddress, pass: cleanPassword },
     });
     await probe.connect();
     await probe.logout();
-  } catch (err) {
+  } catch (err: unknown) {
+    const isAuthError =
+      typeof err === 'object' &&
+      err !== null &&
+      'authenticationFailed' in err &&
+      Boolean((err as { authenticationFailed?: boolean }).authenticationFailed);
+
     return reply.code(400).send({
-      error: err instanceof Error ? err.message : 'Не удалось подключиться к почтовому серверу',
+      error: isAuthError
+        ? 'Неверный логин или пароль приложения (или в настройках ящика отключён IMAP)'
+        : err instanceof Error
+          ? err.message
+          : 'Не удалось подключиться к почтовому серверу',
     });
   }
 
-  const [created] = await db
-    .insert(mailAccounts)
-    .values({
-      userId: user.id,
-      emailAddress: data.emailAddress,
-      displayName: data.displayName || data.emailAddress,
-      imapHost: data.imapHost,
-      imapPort: data.imapPort,
-      imapSecure: data.imapPort === 993,
-      smtpHost: data.smtpHost,
-      smtpPort: data.smtpPort,
-      smtpSecure: data.smtpPort === 465,
-      encryptedSecret: encryptSecret(data.password),
-    })
-    .returning();
+  try {
+    const [created] = await db
+      .insert(mailAccounts)
+      .values({
+        userId: user.id,
+        emailAddress: data.emailAddress,
+        displayName: data.displayName || data.emailAddress,
+        imapHost: data.imapHost,
+        imapPort: data.imapPort,
+        imapSecure: data.imapPort === 993,
+        smtpHost: data.smtpHost,
+        smtpPort: data.smtpPort,
+        smtpSecure: data.smtpPort === 465,
+        encryptedSecret: encryptSecret(cleanPassword),
+      })
+      .returning();
 
-  await syncAccount(created!.id);
+    await syncAccount(created!.id);
 
-  return {
-    id: created!.id,
-    emailAddress: created!.emailAddress,
-    displayName: created!.displayName,
-  };
+    return {
+      id: created!.id,
+      emailAddress: created!.emailAddress,
+      displayName: created!.displayName,
+    };
+  } catch (err) {
+    app.log.error(err);
+    return reply.code(500).send({
+      error: err instanceof Error ? err.message : 'Ошибка при сохранении или синхронизации ящика',
+    });
+  }
 });
 
 // --- Папки и письма (с изоляцией по пользователю) ---
@@ -318,7 +334,6 @@ app.post('/api/sync', async (request, reply) => {
 
 const start = async () => {
   try {
-    await ensureDefaultAccount();
     await app.listen({ port: 3001, host: '127.0.0.1' });
   } catch (err) {
     app.log.error(err);
