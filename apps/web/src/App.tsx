@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertOctagon,
+  Archive,
+  ArrowLeft,
   Download,
+  FileText,
   Folder,
   Image as ImageIcon,
   Inbox,
@@ -8,13 +12,16 @@ import {
   Loader2,
   LogOut,
   Mail,
+  Menu,
   Paperclip,
   PenSquare,
   Plus,
   RefreshCw,
+  Reply,
   Search,
   Send,
   ShieldAlert,
+  Trash2,
   X,
 } from 'lucide-react';
 import { AddAccountModal } from './components/AddAccountModal.js';
@@ -57,11 +64,33 @@ function formatSender(from: EmailAddress[]): string {
   return first.name || first.address;
 }
 
-function formatDate(iso: string | null): string {
+function formatListDate(iso: string | null): string {
   if (!iso) return '';
-  return new Date(iso).toLocaleString('ru-RU', {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+  }
+  if (date.getFullYear() === now.getFullYear()) {
+    return date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' });
+  }
+  return date.toLocaleDateString('ru-RU', {
     day: '2-digit',
-    month: 'short',
+    month: '2-digit',
+    year: 'numeric',
+  });
+}
+
+function formatFullDate(iso: string | null): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString('ru-RU', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
   });
@@ -73,6 +102,14 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
 }
 
+function plural(count: number, one: string, few: string, many: string): string {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return one;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
+  return many;
+}
+
 function getFolderLabel(folder: MailFolder): string {
   if (folder.path.toUpperCase() === 'INBOX') return 'Входящие';
   if (folder.specialUse === '\\Sent') return 'Отправленные';
@@ -80,6 +117,67 @@ function getFolderLabel(folder: MailFolder): string {
   if (folder.specialUse === '\\Trash') return 'Корзина';
   if (folder.specialUse === '\\Junk') return 'Спам';
   return folder.name;
+}
+
+function FolderIcon({ folder, className = 'h-[18px] w-[18px]' }: { folder: MailFolder; className?: string }) {
+  const special = folder.specialUse;
+  if (folder.path.toUpperCase() === 'INBOX') return <Inbox className={className} />;
+  if (special === '\\Sent') return <Send className={className} />;
+  if (special === '\\Drafts') return <FileText className={className} />;
+  if (special === '\\Trash') return <Trash2 className={className} />;
+  if (special === '\\Junk') return <AlertOctagon className={className} />;
+  if (special === '\\Archive') return <Archive className={className} />;
+  return <Folder className={className} />;
+}
+
+function AttachmentIcon({ contentType }: { contentType: string }) {
+  const className = 'h-5 w-5';
+  if (contentType.startsWith('image/')) return <ImageIcon className={className} />;
+  if (contentType === 'application/pdf') return <FileText className={className} />;
+  return <Paperclip className={className} />;
+}
+
+const AVATAR_COLORS = [
+  '#1a73e8',
+  '#188038',
+  '#d93025',
+  '#e37400',
+  '#9334e6',
+  '#0b8043',
+  '#c5221f',
+  '#1967d2',
+];
+
+function avatarColor(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return AVATAR_COLORS[hash % AVATAR_COLORS.length]!;
+}
+
+function Avatar({ label, small = false }: { label: string; small?: boolean }) {
+  const initial = Array.from(label.trim())[0]?.toUpperCase() ?? '?';
+  return (
+    <span
+      aria-hidden="true"
+      className={`flex shrink-0 items-center justify-center rounded-full font-medium text-white ${
+        small ? 'h-8 w-8 text-xs' : 'h-10 w-10 text-sm'
+      }`}
+      style={{ backgroundColor: avatarColor(label) }}
+    >
+      {initial}
+    </span>
+  );
+}
+
+function buildReplySubject(subject: string): string {
+  if (!subject.trim()) return 'Re:';
+  return /^re:/i.test(subject.trim()) ? subject : `Re: ${subject}`;
+}
+
+function isDesktopViewport(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia('(min-width: 768px)').matches;
 }
 
 export function App() {
@@ -90,6 +188,7 @@ export function App() {
   const [folders, setFolders] = useState<MailFolder[]>([]);
   const [unifiedMode, setUnifiedMode] = useState(true);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
+  const [navOpen, setNavOpen] = useState(false);
 
   const [messages, setMessages] = useState<MailMessage[]>([]);
   const [hasMore, setHasMore] = useState(false);
@@ -110,10 +209,12 @@ export function App() {
   const readingPaneRef = useRef<HTMLElement>(null);
   const listedOnceRef = useRef(false);
   const sentinelRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Модалки
   const [addAccountOpen, setAddAccountOpen] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
+  const [composerReply, setComposerReply] = useState(false);
   const [fromAccountId, setFromAccountId] = useState('');
   const [to, setTo] = useState('');
   const [subject, setSubject] = useState('');
@@ -142,8 +243,8 @@ export function App() {
     if (accRes.ok) {
       const accData: MailAccount[] = await accRes.json();
       setAccounts(accData);
-      if (accData.length > 0 && !fromAccountId) {
-        setFromAccountId(accData[0]!.id);
+      if (accData.length > 0) {
+        setFromAccountId((current) => current || accData[0]!.id);
       }
     }
     if (fldRes.ok) {
@@ -185,7 +286,8 @@ export function App() {
         keepSelection && data.messages.some((m) => m.id === selectedId)
           ? selectedId
           : null;
-      setSelectedId(stillPresent ?? data.messages[0]?.id ?? null);
+      // На узких экранах не открываем письмо автоматически: сначала показываем список
+      setSelectedId(stillPresent ?? (isDesktopViewport() ? data.messages[0]?.id ?? null : null));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось загрузить письма');
     } finally {
@@ -274,6 +376,42 @@ export function App() {
     return () => observer.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasMore, messages.length, loadingMore]);
+
+  // Быстрый поиск: Ctrl/Cmd+K или «/» — как в Gmail
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const typing =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable === true;
+
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+
+      if (event.key === '/' && !typing && !composerOpen) {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+
+      if (event.key === 'Escape') {
+        if (composerOpen) {
+          setComposerOpen(false);
+        } else if (document.activeElement === searchInputRef.current && searchQuery) {
+          setSearchQuery('');
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [composerOpen, searchQuery]);
 
   // Догрузка более старой истории с почтового сервера в кеш
   const loadOlderHistory = async () => {
@@ -383,6 +521,24 @@ export function App() {
     }
   };
 
+  const openComposer = () => {
+    setComposerReply(false);
+    setTo('');
+    setSubject('');
+    setBodyText('');
+    setFromAccountId((current) => current || accounts[0]?.id || '');
+    setComposerOpen(true);
+  };
+
+  const openReply = (msg: MailMessage) => {
+    setComposerReply(true);
+    setFromAccountId(msg.accountId);
+    setTo(msg.from[0]?.address ?? '');
+    setSubject(buildReplySubject(msg.subject || ''));
+    setBodyText('');
+    setComposerOpen(true);
+  };
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!fromAccountId) return;
@@ -399,6 +555,7 @@ export function App() {
         throw new Error(data.error ?? 'Ошибка отправки письма');
       }
       setComposerOpen(false);
+      setComposerReply(false);
       setTo('');
       setSubject('');
       setBodyText('');
@@ -416,12 +573,20 @@ export function App() {
     setAccounts([]);
     setFolders([]);
     setMessages([]);
+    setNavOpen(false);
+    setComposerOpen(false);
   };
 
   if (!authChecked) {
     return (
-      <div className="flex h-screen items-center justify-center bg-zinc-950 text-sm text-zinc-500">
-        Загрузка...
+      <div className="flex h-screen flex-col items-center justify-center gap-4 bg-surface text-sm text-muted">
+        <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-brand shadow-lg shadow-brand/25">
+          <Mail className="h-6 w-6 text-white" />
+        </span>
+        <span className="flex items-center gap-2">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          Загрузка почты...
+        </span>
       </div>
     );
   }
@@ -434,60 +599,127 @@ export function App() {
   const body = selectedId ? bodies[selectedId] : undefined;
   const imagesAllowed = selectedId ? Boolean(unblockedIds[selectedId]) : false;
   const accountMap = new Map(accounts.map((a) => [a.id, a.emailAddress]));
+  const selectedFolder = folders.find((f) => f.id === selectedFolderId) ?? null;
+  const listTitle = searchQuery.trim()
+    ? 'Поиск'
+    : unifiedMode
+      ? 'Единый входящий'
+      : selectedFolder
+        ? getFolderLabel(selectedFolder)
+        : 'Почта';
+  const countLabel = `${messages.length} ${plural(messages.length, 'письмо', 'письма', 'писем')}`;
 
   return (
-    <div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
+    <div className="flex h-screen flex-col overflow-hidden bg-surface text-zinc-100">
       {/* Верхняя панель */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-zinc-800 px-4">
-        <div className="flex items-center gap-2.5 font-semibold tracking-tight">
-          <Mail className="h-5 w-5 text-indigo-400" />
-          <span>OpenedMail</span>
+      <header className="z-20 flex h-16 shrink-0 items-center gap-2 border-b border-line bg-panel px-3 sm:gap-4 sm:px-4">
+        <button
+          type="button"
+          onClick={() => setNavOpen(true)}
+          className="rounded-full p-2 text-zinc-300 transition hover:bg-raised lg:hidden"
+          aria-label="Открыть меню"
+        >
+          <Menu className="h-5 w-5" />
+        </button>
+
+        <div className="flex shrink-0 items-center gap-2.5">
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand shadow-lg shadow-brand/25">
+            <Mail className="h-5 w-5 text-white" />
+          </span>
+          <span className="hidden text-lg font-medium tracking-tight text-zinc-100 sm:block">
+            OpenedMail
+          </span>
         </div>
 
-        <div className="relative max-w-md flex-1">
-          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-zinc-500" />
-          <input
-            type="search"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Поиск по всем ящикам..."
-            className="w-full rounded-lg border border-zinc-800 bg-zinc-900 py-1.5 pr-3 pl-9 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
-          />
+        <div className="mx-auto min-w-0 w-full max-w-2xl">
+          <div className="relative">
+            <Search className="pointer-events-none absolute top-1/2 left-4 h-[18px] w-[18px] -translate-y-1/2 text-muted" />
+            <input
+              ref={searchInputRef}
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Поиск в почте"
+              className="h-11 w-full rounded-full border border-transparent bg-raised pr-20 pl-11 text-sm text-zinc-100 placeholder:text-muted/80 transition focus:border-brand-soft/30 focus:bg-panel focus:ring-2 focus:ring-brand/25 focus:outline-none"
+            />
+            {searchQuery ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  searchInputRef.current?.focus();
+                }}
+                className="absolute top-1/2 right-3 -translate-y-1/2 rounded-full p-1 text-muted transition hover:bg-hover hover:text-zinc-100"
+                aria-label="Очистить поиск"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            ) : (
+              <kbd className="pointer-events-none absolute top-1/2 right-4 hidden -translate-y-1/2 rounded border border-line bg-panel px-1.5 py-0.5 text-[10px] text-muted sm:block">
+                Ctrl K
+              </kbd>
+            )}
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => void handleSync()}
-            disabled={syncing}
-            className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
+        <div className="flex shrink-0 items-center gap-1.5">
+          <div
+            className="ml-1 hidden items-center gap-2 rounded-full bg-raised py-1 pr-3 pl-1 sm:flex"
+            title={user.email}
           >
-            <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
-            <span>{syncing ? 'Синхронизация...' : 'Обновить'}</span>
-          </button>
-
+            <Avatar label={user.email} small />
+            <span className="hidden max-w-[140px] truncate text-xs text-muted xl:block">
+              {user.email}
+            </span>
+          </div>
           <button
+            type="button"
             onClick={() => void handleLogout()}
             title={`Выйти (${user.email})`}
-            className="rounded-lg border border-zinc-800 bg-zinc-900 p-2 text-zinc-400 transition hover:bg-zinc-800 hover:text-white"
+            className="rounded-full p-2 text-muted transition hover:bg-raised hover:text-zinc-100"
           >
-            <LogOut className="h-4 w-4" />
+            <LogOut className="h-[18px] w-[18px]" />
           </button>
         </div>
       </header>
 
       {error && (
-        <div className="border-b border-red-900/50 bg-red-950/50 px-4 py-2.5 text-sm text-red-200">
-          {error}
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-sm text-red-200">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="rounded-full p-1 transition hover:bg-red-500/15"
+            aria-label="Закрыть сообщение об ошибке"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1">
-        {/* Боковая панель аккаунтов и папок */}
-        <nav className="w-60 shrink-0 overflow-y-auto border-r border-zinc-800 bg-zinc-950 p-3">
+      <div className="relative flex min-h-0 flex-1">
+        {navOpen && (
           <button
-            onClick={() => setComposerOpen(true)}
+            type="button"
+            aria-label="Закрыть меню"
+            onClick={() => setNavOpen(false)}
+            className="absolute inset-0 z-30 bg-black/60 lg:hidden"
+          />
+        )}
+
+        {/* Боковая панель аккаунтов и папок */}
+        <nav
+          className={`absolute inset-y-0 left-0 z-40 flex w-64 shrink-0 flex-col overflow-y-auto border-r border-line bg-panel p-3 transition-transform duration-200 lg:static lg:translate-x-0 ${
+            navOpen ? 'translate-x-0' : '-translate-x-full'
+          }`}
+        >
+          <button
+            onClick={() => {
+              setNavOpen(false);
+              openComposer();
+            }}
             disabled={accounts.length === 0}
-            className="mb-4 flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+            className="mb-5 flex w-full items-center gap-3 rounded-2xl bg-brand px-5 py-3.5 text-sm font-medium text-white shadow-lg shadow-brand/20 transition hover:bg-brand-hover disabled:opacity-50"
           >
             <PenSquare className="h-4 w-4" />
             <span>Написать</span>
@@ -499,15 +731,16 @@ export function App() {
               setSearchQuery('');
               setUnifiedMode(true);
               setSelectedFolderId(null);
+              setNavOpen(false);
             }}
-            className={`mb-4 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm transition ${
+            className={`mb-4 flex w-full items-center gap-3 rounded-full px-3.5 py-2 text-left text-[13px] transition ${
               unifiedMode && !searchQuery.trim()
-                ? 'bg-zinc-800 font-medium text-white'
-                : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+                ? 'bg-brand/15 font-medium text-brand-soft'
+                : 'text-zinc-300 hover:bg-raised'
             }`}
           >
-            <Layers className="h-4 w-4 shrink-0 text-indigo-400" />
-            <span>Единый входящий</span>
+            <Layers className="h-[18px] w-[18px] shrink-0" />
+            <span className="truncate">Единый входящий</span>
           </button>
 
           {/* Список подключённых ящиков */}
@@ -516,8 +749,11 @@ export function App() {
               const accFolders = folders.filter((f) => f.accountId === acc.id);
               return (
                 <div key={acc.id}>
-                  <div className="mb-1 truncate px-2 text-xs font-semibold tracking-wider text-zinc-500 uppercase">
-                    {acc.emailAddress}
+                  <div className="mb-1.5 flex items-center gap-2 px-3">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-brand-soft/80" />
+                    <span className="truncate text-[11px] font-medium tracking-wide text-muted uppercase">
+                      {acc.emailAddress}
+                    </span>
                   </div>
                   <ul className="space-y-0.5">
                     {accFolders.map((folder) => {
@@ -525,8 +761,6 @@ export function App() {
                         !unifiedMode &&
                         !searchQuery.trim() &&
                         folder.id === selectedFolderId;
-                      const isInbox = folder.path.toUpperCase() === 'INBOX';
-                      const isSent = folder.specialUse === '\\Sent';
 
                       return (
                         <li key={folder.id}>
@@ -535,20 +769,20 @@ export function App() {
                               setSearchQuery('');
                               setUnifiedMode(false);
                               setSelectedFolderId(folder.id);
+                              setNavOpen(false);
                             }}
-                            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-sm transition ${
+                            className={`flex w-full items-center gap-3 rounded-full px-3.5 py-2 text-left text-[13px] transition ${
                               active
-                                ? 'bg-zinc-800 font-medium text-white'
-                                : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+                                ? 'bg-brand/15 font-medium text-brand-soft'
+                                : 'text-zinc-300 hover:bg-raised'
                             }`}
                           >
-                            {isInbox ? (
-                              <Inbox className="h-4 w-4 shrink-0 text-indigo-400" />
-                            ) : isSent ? (
-                              <Send className="h-4 w-4 shrink-0 text-zinc-400" />
-                            ) : (
-                              <Folder className="h-4 w-4 shrink-0 text-zinc-500" />
-                            )}
+                            <FolderIcon
+                              folder={folder}
+                              className={`h-[18px] w-[18px] shrink-0 ${
+                                active ? 'text-brand-soft' : 'text-muted'
+                              }`}
+                            />
                             <span className="truncate">{getFolderLabel(folder)}</span>
                           </button>
                         </li>
@@ -561,244 +795,378 @@ export function App() {
           </div>
 
           <button
-            onClick={() => setAddAccountOpen(true)}
-            className="mt-5 flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-zinc-800 px-3 py-2 text-xs text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-200"
+            onClick={() => {
+              setNavOpen(false);
+              setAddAccountOpen(true);
+            }}
+            className="mt-5 flex w-full items-center justify-center gap-1.5 rounded-full border border-dashed border-line px-3 py-2 text-xs text-muted transition hover:border-muted/50 hover:text-zinc-200"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>Добавить ящик</span>
           </button>
+
+          <div className="mt-auto flex items-center justify-between gap-2 px-3 pt-6 text-[11px] text-muted/70">
+            <span>Быстрый поиск</span>
+            <kbd className="rounded border border-line bg-raised px-1.5 py-0.5 text-[10px]">
+              Ctrl K
+            </kbd>
+          </div>
         </nav>
 
         {/* Список писем */}
-        <aside className="w-96 shrink-0 overflow-y-auto border-r border-zinc-800 bg-zinc-950">
-          {accounts.length === 0 ? (
-            <div className="p-6 text-center text-sm text-zinc-500">
-              <p className="mb-3">У вас пока нет подключённых почтовых ящиков.</p>
-              <button
-                onClick={() => setAddAccountOpen(true)}
-                className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
-              >
-                Подключить первый ящик
-              </button>
+        <aside className="flex w-full shrink-0 flex-col border-r border-line bg-surface sm:w-[360px] xl:w-[420px]">
+          <div className="flex h-16 shrink-0 items-center justify-between gap-2 border-b border-line px-4">
+            <div className="min-w-0">
+              <h1 className="truncate text-[15px] font-medium text-zinc-100">{listTitle}</h1>
+              {messages.length > 0 && (
+                <p className="truncate text-[11px] text-muted">{countLabel}</p>
+              )}
             </div>
-          ) : loading && messages.length === 0 ? (
-            <div className="p-6 text-sm text-zinc-500">Загрузка писем...</div>
-          ) : messages.length === 0 ? (
-            <div className="p-6 text-sm text-zinc-500">Писем не найдено</div>
-          ) : (
-            <ul className="divide-y divide-zinc-800/70">
-              {messages.map((msg) => {
-                const isSelected = msg.id === selectedId;
-                const isUnread = !msg.flags.includes('\\Seen');
+            <button
+              type="button"
+              onClick={() => void handleSync()}
+              disabled={syncing}
+              title="Синхронизировать почту"
+              className="rounded-full p-2 text-muted transition hover:bg-raised hover:text-zinc-100 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-[18px] w-[18px] ${syncing ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
 
-                return (
-                  <li key={msg.id}>
-                    <button
-                      onClick={() => void handleSelectMessage(msg)}
-                      className={`w-full px-4 py-3.5 text-left transition ${
-                        isSelected ? 'bg-zinc-900' : 'hover:bg-zinc-900/50'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span
-                          className={`truncate text-sm ${
-                            isUnread
-                              ? 'font-semibold text-white'
-                              : 'font-medium text-zinc-300'
-                          }`}
-                        >
-                          {formatSender(msg.from)}
-                        </span>
-                        <span className="shrink-0 text-xs text-zinc-500">
-                          {formatDate(msg.date)}
-                        </span>
-                      </div>
-
-                      <div className="mt-1 flex items-center gap-1.5">
-                        {isUnread && (
-                          <span className="h-2 w-2 shrink-0 rounded-full bg-indigo-500" />
-                        )}
-                        <span
-                          className={`truncate text-sm ${
-                            isUnread ? 'text-zinc-100' : 'text-zinc-400'
-                          }`}
-                        >
-                          {msg.subject || '(Без темы)'}
-                        </span>
-                        {msg.hasAttachments && (
-                          <Paperclip className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-                        )}
-                      </div>
-
-                      {unifiedMode && accounts.length > 1 && (
-                        <div className="mt-1 text-[11px] text-indigo-400/80">
-                          {accountMap.get(msg.accountId)}
-                        </div>
-                      )}
-
-                      {msg.snippet && (
-                        <p className="mt-1 line-clamp-1 text-xs text-zinc-500">
-                          {msg.snippet}
-                        </p>
-                      )}
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
+          {loading && messages.length > 0 && (
+            <div className="h-0.5 shrink-0 animate-pulse bg-brand" />
           )}
-          {accounts.length > 0 && (
-            <div ref={sentinelRef} className="space-y-3 px-4 py-4">
-              {hasMore && (
-                <div className="text-center text-xs text-zinc-500">
-                  {loadingMore ? 'Загрузка...' : ''}
+
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {accounts.length === 0 ? (
+              <div className="flex flex-col items-center gap-3 px-6 py-16 text-center">
+                <div className="flex h-16 w-16 items-center justify-center rounded-full bg-panel">
+                  <Mail className="h-7 w-7 text-muted" />
                 </div>
-              )}
-              {!hasMore && messages.length > 0 && (
+                <p className="text-sm text-zinc-300">Пока нет подключённых ящиков</p>
                 <button
-                  onClick={() => void loadOlderHistory()}
-                  disabled={loadingOlder}
-                  className="w-full rounded-lg border border-dashed border-zinc-800 px-3 py-2 text-xs text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-200 disabled:opacity-50"
+                  onClick={() => setAddAccountOpen(true)}
+                  className="rounded-full bg-brand px-4 py-2 text-xs font-medium text-white transition hover:bg-brand-hover"
                 >
-                  {loadingOlder
-                    ? 'Скачиваем историю с сервера...'
-                    : 'Загрузить более старые письма с сервера'}
+                  Подключить первый ящик
                 </button>
-              )}
-            </div>
-          )}
+              </div>
+            ) : loading && messages.length === 0 ? (
+              <div>
+                {Array.from({ length: 7 }).map((_, index) => (
+                  <div
+                    key={index}
+                    className="flex animate-pulse gap-3 border-b border-line/60 px-4 py-3"
+                  >
+                    <div className="h-10 w-10 shrink-0 rounded-full bg-raised" />
+                    <div className="flex-1 space-y-2 py-1">
+                      <div className="h-3 w-1/3 rounded bg-raised" />
+                      <div className="h-3 w-4/5 rounded bg-raised" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : messages.length === 0 ? (
+              <div className="flex flex-col items-center gap-3 px-6 py-16 text-center">
+                <div className="flex h-16 w-16 items-center justify-center rounded-full bg-panel">
+                  <Inbox className="h-7 w-7 text-muted" />
+                </div>
+                <p className="text-sm text-zinc-300">
+                  {searchQuery.trim() ? 'Ничего не найдено' : 'Писем нет'}
+                </p>
+                <p className="text-xs text-muted">
+                  {searchQuery.trim()
+                    ? 'Попробуйте изменить запрос'
+                    : 'Новые письма появятся здесь после синхронизации'}
+                </p>
+              </div>
+            ) : (
+              <ul>
+                {messages.map((msg) => {
+                  const isSelected = msg.id === selectedId;
+                  const isUnread = !msg.flags.includes('\\Seen');
+
+                  return (
+                    <li key={msg.id}>
+                      <button
+                        onClick={() => void handleSelectMessage(msg)}
+                        className={`group relative flex w-full gap-3 border-b border-line/60 px-4 py-3 text-left transition ${
+                          isSelected ? 'bg-brand/10' : 'hover:bg-raised/70'
+                        }`}
+                      >
+                        {isSelected && (
+                          <span className="absolute inset-y-2 left-0 w-0.5 rounded-full bg-brand-soft" />
+                        )}
+                        <Avatar label={formatSender(msg.from)} />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-baseline justify-between gap-3">
+                            <span
+                              className={`flex min-w-0 items-center gap-1.5 truncate text-[13px] ${
+                                isUnread
+                                  ? 'font-semibold text-zinc-50'
+                                  : 'font-medium text-zinc-300'
+                              }`}
+                            >
+                              {isUnread && (
+                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-brand-soft" />
+                              )}
+                              <span className="truncate">{formatSender(msg.from)}</span>
+                            </span>
+                            <span className="shrink-0 text-[11px] text-muted">
+                              {formatListDate(msg.date)}
+                            </span>
+                          </div>
+
+                          <div
+                            className={`mt-0.5 flex items-center gap-1.5 truncate text-[13px] ${
+                              isUnread ? 'text-zinc-100' : 'text-zinc-300'
+                            }`}
+                          >
+                            <span className="truncate">
+                              {msg.subject || '(Без темы)'}
+                              {msg.snippet && (
+                                <span className="font-normal text-muted">
+                                  {' '}
+                                  — {msg.snippet}
+                                </span>
+                              )}
+                            </span>
+                            {msg.hasAttachments && (
+                              <Paperclip className="h-3.5 w-3.5 shrink-0 text-muted" />
+                            )}
+                          </div>
+
+                          {unifiedMode && accounts.length > 1 && (
+                            <div className="mt-1 truncate text-[11px] text-brand-soft/80">
+                              {accountMap.get(msg.accountId)}
+                            </div>
+                          )}
+                        </div>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+
+            {accounts.length > 0 && (
+              <div ref={sentinelRef} className="space-y-3 px-4 py-4">
+                {hasMore && (
+                  <div className="flex items-center justify-center py-1 text-xs text-muted">
+                    {loadingMore ? (
+                      <span className="flex items-center gap-2">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Загрузка...
+                      </span>
+                    ) : null}
+                  </div>
+                )}
+                {!hasMore && messages.length > 0 && (
+                  <button
+                    onClick={() => void loadOlderHistory()}
+                    disabled={loadingOlder}
+                    className="w-full rounded-full border border-dashed border-line px-3 py-2 text-xs text-muted transition hover:border-muted/50 hover:text-zinc-200 disabled:opacity-50"
+                  >
+                    {loadingOlder
+                      ? 'Скачиваем историю с сервера...'
+                      : 'Загрузить более старые письма'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </aside>
 
         {/* Просмотр письма */}
-        <main ref={readingPaneRef} className="min-w-0 flex-1 overflow-y-auto bg-zinc-900/30 p-6">
+        <main
+          ref={readingPaneRef}
+          className={`min-w-0 flex-1 overflow-y-auto bg-surface ${
+            selected ? 'absolute inset-0 z-10 md:static md:z-auto' : 'hidden md:block'
+          }`}
+        >
           {!selected ? (
-            <div className="flex h-full items-center justify-center text-sm text-zinc-500">
-              Выберите письмо слева для просмотра
+            <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
+              <div className="flex h-20 w-20 items-center justify-center rounded-full bg-panel">
+                <Mail className="h-8 w-8 text-muted" />
+              </div>
+              <div>
+                <p className="text-sm font-medium text-zinc-200">Выберите письмо</p>
+                <p className="mt-1 text-xs text-muted">
+                  Откройте письмо из списка, чтобы прочитать его здесь
+                </p>
+              </div>
             </div>
           ) : (
-            <div className="mx-auto max-w-4xl space-y-5">
-              <div className="border-b border-zinc-800 pb-4">
-                <h1 className="text-xl font-semibold text-white">
-                  {selected.subject || '(Без темы)'}
-                </h1>
+            <div className="mx-auto max-w-4xl px-5 py-6 sm:px-8">
+              <button
+                type="button"
+                onClick={() => setSelectedId(null)}
+                className="mb-4 flex items-center gap-1.5 rounded-full px-2 py-1 text-sm text-muted transition hover:bg-raised hover:text-zinc-100 md:hidden"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                К списку
+              </button>
 
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm text-zinc-400">
-                  <div>
-                    <span className="font-medium text-zinc-200">
-                      {formatSender(selected.from)}
-                    </span>
-                    {selected.from[0]?.address && (
-                      <span className="ml-1.5 text-zinc-500">
-                        &lt;{selected.from[0].address}&gt;
-                      </span>
-                    )}
+              <div className="flex items-start justify-between gap-4 border-b border-line pb-5">
+                <div className="min-w-0">
+                  <h2 className="text-xl font-medium break-words text-zinc-50 sm:text-2xl">
+                    {selected.subject || '(Без темы)'}
+                  </h2>
+
+                  <div className="mt-4 flex items-start gap-3">
+                    <Avatar label={formatSender(selected.from)} />
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                        <span className="text-sm font-medium text-zinc-100">
+                          {formatSender(selected.from)}
+                        </span>
+                        {selected.from[0]?.address && (
+                          <span className="text-xs text-muted">
+                            &lt;{selected.from[0].address}&gt;
+                          </span>
+                        )}
+                      </div>
+                      {selected.to.length > 0 && (
+                        <div className="mt-0.5 truncate text-xs text-muted">
+                          Кому: {selected.to.map((address) => address.address).join(', ')}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-xs text-zinc-500">
-                    {formatDate(selected.date)}
-                  </div>
+                </div>
+
+                <div className="flex shrink-0 flex-col items-end gap-2">
+                  <span className="text-xs whitespace-nowrap text-muted">
+                    {formatFullDate(selected.date)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => openReply(selected)}
+                    title="Ответить"
+                    className="flex items-center gap-1.5 rounded-full border border-line bg-panel px-3 py-1.5 text-xs text-zinc-300 transition hover:bg-raised hover:text-zinc-100"
+                  >
+                    <Reply className="h-4 w-4" />
+                    <span className="hidden sm:inline">Ответить</span>
+                  </button>
                 </div>
               </div>
 
-              {body?.hasBlockedImages && !imagesAllowed && (
-                <div className="flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-950/30 px-4 py-2.5 text-sm text-amber-200">
-                  <div className="flex items-center gap-2">
-                    <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
-                    <span>
-                      Внешние изображения заблокированы для защиты от отслеживания.
-                    </span>
+              <div className="mt-5 space-y-4">
+                {body?.hasBlockedImages && !imagesAllowed && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+                    <div className="flex items-center gap-2">
+                      <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
+                      <span>
+                        Внешние изображения заблокированы для защиты от отслеживания.
+                      </span>
+                    </div>
+                    <button
+                      onClick={() =>
+                        setUnblockedIds((prev) => ({
+                          ...prev,
+                          [selected.id]: true,
+                        }))
+                      }
+                      className="flex shrink-0 items-center gap-1.5 rounded-full bg-amber-500/20 px-3 py-1 text-xs font-medium text-amber-100 transition hover:bg-amber-500/30"
+                    >
+                      <ImageIcon className="h-3.5 w-3.5" />
+                      <span>Показать картинки</span>
+                    </button>
                   </div>
-                  <button
-                    onClick={() =>
-                      setUnblockedIds((prev) => ({
-                        ...prev,
-                        [selected.id]: true,
-                      }))
-                    }
-                    className="flex shrink-0 items-center gap-1.5 rounded-md bg-amber-500/20 px-3 py-1 text-xs font-medium text-amber-100 transition hover:bg-amber-500/30"
-                  >
-                    <ImageIcon className="h-3.5 w-3.5" />
-                    <span>Показать картинки</span>
-                  </button>
-                </div>
-              )}
+                )}
 
-              {!body ? (
-                <div className="p-6 text-sm text-zinc-500">
-                  {bodyLoading ? 'Загрузка письма...' : 'Не удалось загрузить письмо'}
-                </div>
-              ) : (
-                <>
-                  {body.safeHtml ? (
-                    <SafeEmailFrame html={body.safeHtml} showImages={imagesAllowed} />
-                  ) : (
-                    <pre className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-900 p-4 font-sans text-sm text-zinc-200">
-                      {body.text ?? '(Пустое письмо)'}
-                    </pre>
-                  )}
+                {!body ? (
+                  <div className="flex items-center gap-2 rounded-xl border border-line bg-panel px-5 py-10 text-sm text-muted">
+                    {bodyLoading ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Загрузка письма...
+                      </>
+                    ) : (
+                      'Не удалось загрузить письмо'
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    {body.safeHtml ? (
+                      <div className="overflow-hidden rounded-xl border border-line bg-white shadow-sm">
+                        <SafeEmailFrame html={body.safeHtml} showImages={imagesAllowed} />
+                      </div>
+                    ) : (
+                      <pre className="rounded-xl border border-line bg-panel p-5 font-sans text-sm leading-relaxed whitespace-pre-wrap text-zinc-200">
+                        {body.text ?? '(Пустое письмо)'}
+                      </pre>
+                    )}
 
-                  {body.attachments.length > 0 && (
-                    <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
-                      <h2 className="mb-3 flex items-center gap-2 text-sm font-medium text-zinc-200">
-                        <Paperclip className="h-4 w-4 text-zinc-400" />
-                        <span>Вложения ({body.attachments.length})</span>
-                      </h2>
-                      {attachmentError && (
-                        <div className="mb-3 rounded-md border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-200">
-                          {attachmentError}
-                        </div>
-                      )}
-                      <ul className="space-y-2">
-                        {body.attachments.map((attachment) => (
-                          <li
-                            key={attachment.id}
-                            className="flex items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2"
-                          >
-                            <div className="min-w-0">
-                              <div className="truncate text-sm text-zinc-200">
-                                {attachment.filename || 'Без имени'}
+                    {body.attachments.length > 0 && (
+                      <section className="pt-2">
+                        <h3 className="mb-3 flex items-center gap-2 text-sm font-medium text-zinc-200">
+                          <Paperclip className="h-4 w-4 text-muted" />
+                          <span>
+                            Вложения ({body.attachments.length})
+                          </span>
+                        </h3>
+                        {attachmentError && (
+                          <div className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                            {attachmentError}
+                          </div>
+                        )}
+                        <ul className="grid gap-2 sm:grid-cols-2">
+                          {body.attachments.map((attachment) => (
+                            <li
+                              key={attachment.id}
+                              className="flex items-center gap-3 rounded-xl border border-line bg-panel p-3"
+                            >
+                              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-raised text-brand-soft">
+                                <AttachmentIcon contentType={attachment.contentType} />
                               </div>
-                              <div className="text-xs text-zinc-500">
-                                {formatFileSize(attachment.size)}
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-sm text-zinc-200">
+                                  {attachment.filename || 'Без имени'}
+                                </div>
+                                <div className="text-xs text-muted">
+                                  {formatFileSize(attachment.size)}
+                                </div>
                               </div>
-                            </div>
-                            {attachment.canDownload ? (
-                              <button
-                                type="button"
-                                onClick={() => void handleDownloadAttachment(attachment)}
-                                disabled={downloadingAttachmentId === attachment.id}
-                                title={
-                                  attachment.isCached
-                                    ? undefined
-                                    : 'Будет загружено с почтового сервера'
-                                }
-                                className="flex shrink-0 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 transition hover:bg-zinc-700 disabled:cursor-wait disabled:opacity-60"
-                              >
-                                {downloadingAttachmentId === attachment.id ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                  <Download className="h-3.5 w-3.5" />
-                                )}
-                                <span>
-                                  {downloadingAttachmentId === attachment.id
-                                    ? 'Загрузка...'
-                                    : 'Скачать'}
+                              {attachment.canDownload ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDownloadAttachment(attachment)}
+                                  disabled={downloadingAttachmentId === attachment.id}
+                                  title={
+                                    attachment.isCached
+                                      ? 'Скачать'
+                                      : 'Будет загружено с почтового сервера'
+                                  }
+                                  className="flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-raised px-2.5 py-1.5 text-xs text-zinc-200 transition hover:bg-hover disabled:cursor-wait disabled:opacity-60"
+                                >
+                                  {downloadingAttachmentId === attachment.id ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Download className="h-3.5 w-3.5" />
+                                  )}
+                                  <span className="hidden sm:inline">
+                                    {downloadingAttachmentId === attachment.id
+                                      ? 'Загрузка...'
+                                      : 'Скачать'}
+                                  </span>
+                                </button>
+                              ) : (
+                                <span
+                                  className="shrink-0 text-xs text-muted"
+                                  title="Вложение слишком большое для скачивания"
+                                >
+                                  Слишком большое
                                 </span>
-                              </button>
-                            ) : (
-                              <span
-                                className="shrink-0 text-xs text-zinc-500"
-                                title="Вложение слишком большое для скачивания"
-                              >
-                                Слишком большое
-                              </span>
-                            )}
-                          </li>
-                        ))}
-                      </ul>
-                    </section>
-                  )}
-                </>
-              )}
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    )}
+                  </>
+                )}
+              </div>
             </div>
           )}
         </main>
@@ -815,37 +1183,44 @@ export function App() {
         />
       )}
 
-      {/* Модальное окно отправки письма */}
+      {/* Окно написания письма в стиле Gmail */}
       {composerOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+        <div className="fixed inset-x-0 bottom-0 z-50 sm:inset-x-auto sm:right-6 sm:w-[540px]">
           <form
             onSubmit={(e) => void handleSend(e)}
-            className="w-full max-w-xl rounded-xl border border-zinc-800 bg-zinc-900 shadow-2xl"
+            className="flex max-h-[85vh] flex-col overflow-hidden rounded-t-2xl border border-line bg-panel shadow-2xl shadow-black/50"
           >
-            <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
-              <h2 className="text-sm font-semibold text-white">Новое письмо</h2>
+            <div className="flex shrink-0 items-center justify-between rounded-t-2xl bg-raised px-4 py-2.5">
+              <h2 className="text-sm font-medium text-zinc-100">
+                {composerReply ? 'Ответ' : 'Новое письмо'}
+              </h2>
               <button
                 type="button"
                 onClick={() => setComposerOpen(false)}
-                className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                className="rounded-full p-1 text-muted transition hover:bg-hover hover:text-zinc-100"
+                aria-label="Закрыть окно письма"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="space-y-3 p-4">
-              {accounts.length > 1 && (
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {accounts.length > 1 ? (
                 <select
                   value={fromAccountId}
                   onChange={(e) => setFromAccountId(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  className="w-full border-b border-line bg-transparent px-4 py-2.5 text-sm text-zinc-200 focus:outline-none"
                 >
                   {accounts.map((acc) => (
-                    <option key={acc.id} value={acc.id}>
+                    <option key={acc.id} value={acc.id} className="bg-panel">
                       От: {acc.emailAddress}
                     </option>
                   ))}
                 </select>
+              ) : (
+                <div className="truncate border-b border-line px-4 py-2.5 text-xs text-muted">
+                  От: {accounts[0]?.emailAddress ?? '—'}
+                </div>
               )}
 
               <input
@@ -853,42 +1228,57 @@ export function App() {
                 required
                 value={to}
                 onChange={(e) => setTo(e.target.value)}
-                placeholder="Кому (email)"
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+                placeholder="Кому"
+                autoFocus={!composerReply}
+                className="w-full border-b border-line bg-transparent px-4 py-2.5 text-sm text-zinc-100 placeholder:text-muted/70 focus:border-brand-soft/40 focus:outline-none"
               />
               <input
                 type="text"
                 value={subject}
                 onChange={(e) => setSubject(e.target.value)}
                 placeholder="Тема"
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+                className="w-full border-b border-line bg-transparent px-4 py-2.5 text-sm text-zinc-100 placeholder:text-muted/70 focus:border-brand-soft/40 focus:outline-none"
               />
               <textarea
                 required
-                rows={8}
+                rows={10}
                 value={bodyText}
                 onChange={(e) => setBodyText(e.target.value)}
-                placeholder="Текст сообщения..."
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    e.currentTarget.form?.requestSubmit();
+                  }
+                }}
+                autoFocus={composerReply}
+                placeholder="Текст письма..."
+                className="min-h-[180px] w-full resize-none bg-transparent px-4 py-3 text-sm leading-relaxed text-zinc-100 placeholder:text-muted/70 focus:outline-none"
               />
             </div>
 
-            <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3">
-              <button
-                type="button"
-                onClick={() => setComposerOpen(false)}
-                className="rounded-lg border border-zinc-800 px-3 py-1.5 text-sm text-zinc-300 hover:bg-zinc-800"
-              >
-                Отмена
-              </button>
-              <button
-                type="submit"
-                disabled={sending}
-                className="flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-              >
-                <Send className="h-3.5 w-3.5" />
-                <span>{sending ? 'Отправка...' : 'Отправить'}</span>
-              </button>
+            <div className="flex shrink-0 items-center justify-between gap-2 border-t border-line px-4 py-2.5">
+              <span className="text-[11px] text-muted/70">Ctrl+Enter — отправить</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setComposerOpen(false)}
+                  className="rounded-full px-3 py-1.5 text-sm text-zinc-300 transition hover:bg-raised"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="submit"
+                  disabled={sending}
+                  className="flex items-center gap-2 rounded-full bg-brand px-4 py-1.5 text-sm font-medium text-white transition hover:bg-brand-hover disabled:opacity-50"
+                >
+                  {sending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Send className="h-3.5 w-3.5" />
+                  )}
+                  <span>{sending ? 'Отправка...' : 'Отправить'}</span>
+                </button>
+              </div>
             </div>
           </form>
         </div>

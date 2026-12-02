@@ -129,7 +129,7 @@ export function SafeEmailFrame({ html, showImages }: SafeEmailFrameProps) {
       sandbox="allow-scripts"
       srcDoc={srcDoc}
       style={{ height: `${height}px` }}
-      className="w-full rounded-lg border border-zinc-800 bg-white"
+      className="block w-full bg-white"
     />
   );
 }
