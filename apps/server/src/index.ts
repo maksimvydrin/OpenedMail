@@ -16,7 +16,7 @@ import { markMessageAsRead, sendEmail } from './mail/actions.js';
 import { createSafeImapClient } from './mail/imap.js';
 import { encryptSecret } from './security/crypto.js';
 import { assertSafeMailHost } from './security/ssrf.js';
-import { syncAccount } from './sync/engine.js';
+import { loadOlderMessages, syncAccount } from './sync/engine.js';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -51,6 +51,11 @@ const addAccountSchema = z.object({
   smtpHost: z.string().min(3).max(255),
   smtpPort: z.literal(465, { errorMap: () => ({ message: 'SMTP поддерживается только через 465 (SMTPS)' }) }).default(465),
   password: z.string().min(1, 'Введите пароль приложения'),
+});
+
+const loadOlderSchema = z.object({
+  folderId: z.string().uuid(),
+  count: z.number().int().min(1).max(200).default(50),
 });
 
 const sendMailSchema = z.object({
@@ -250,7 +255,15 @@ app.get('/api/folders', async (request, reply) => {
   });
 });
 
-app.get<{ Querystring: { folderId?: string; accountId?: string; unified?: string; q?: string } }>(
+app.get<{
+  Querystring: {
+    folderId?: string;
+    accountId?: string;
+    unified?: string;
+    q?: string;
+    offset?: string;
+  };
+}>(
   '/api/messages',
   async (request, reply) => {
     const user = await requireUser(request, reply);
@@ -297,27 +310,90 @@ app.get<{ Querystring: { folderId?: string; accountId?: string; unified?: string
       return [];
     }
 
+    const offset = Math.max(0, Number(request.query.offset) || 0);
+    const limit = 50;
+
+    // Тела писем в список не отдаём — они грузятся по /api/messages/:id
     const list = await db.query.messages.findMany({
       where: and(...conditions),
       orderBy: [desc(messages.sentAt), desc(messages.uid)],
-      limit: 50,
+      limit: limit + 1,
+      offset,
     });
 
-    return list.map((m) => ({
-      id: m.id,
-      accountId: m.accountId,
-      uid: m.uid,
-      flags: m.flags,
-      subject: m.subject,
-      from: m.fromAddresses,
-      to: m.toAddresses,
-      date: m.sentAt,
-      snippet: m.snippet,
-      text: m.textBody,
-      safeHtml: m.safeHtml,
-      hasBlockedImages: m.hasBlockedImages,
-      hasAttachments: m.hasAttachments,
-    }));
+    const hasMore = list.length > limit;
+    return {
+      messages: list.slice(0, limit).map((m) => ({
+        id: m.id,
+        accountId: m.accountId,
+        uid: m.uid,
+        flags: m.flags,
+        subject: m.subject,
+        from: m.fromAddresses,
+        to: m.toAddresses,
+        date: m.sentAt,
+        snippet: m.snippet,
+        hasBlockedImages: m.hasBlockedImages,
+        hasAttachments: m.hasAttachments,
+      })),
+      hasMore,
+    };
+  }
+);
+
+// Тело письма грузится по требованию — список отдаёт только метаданные
+app.get<{ Params: { id: string } }>('/api/messages/:id', async (request, reply) => {
+  const user = await requireUser(request, reply);
+  if (!user) return;
+
+  if (!z.string().uuid().safeParse(request.params.id).success) {
+    return reply.code(400).send({ error: 'Некорректный идентификатор письма' });
+  }
+
+  const [msg] = await db
+    .select({
+      id: messages.id,
+      text: messages.textBody,
+      safeHtml: messages.safeHtml,
+      hasBlockedImages: messages.hasBlockedImages,
+    })
+    .from(messages)
+    .innerJoin(mailAccounts, eq(mailAccounts.id, messages.accountId))
+    .where(and(eq(messages.id, request.params.id), eq(mailAccounts.userId, user.id)));
+
+  if (!msg) return reply.code(404).send({ error: 'Письмо не найдено' });
+  return msg;
+});
+
+// Догрузка более старой истории папки с IMAP в кеш
+app.post<{ Body: { folderId?: string; count?: number } }>(
+  '/api/folders/load-older',
+  async (request, reply) => {
+    const user = await requireUser(request, reply);
+    if (!user) return;
+
+    const parsed = loadOlderSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.issues[0]?.message });
+    }
+
+    const folder = await db.query.folders.findFirst({
+      where: eq(folders.id, parsed.data.folderId),
+      with: {},
+    });
+    if (!folder) return reply.code(404).send({ error: 'Папка не найдена' });
+
+    const owner = await db.query.mailAccounts.findFirst({
+      where: and(eq(mailAccounts.id, folder.accountId), eq(mailAccounts.userId, user.id)),
+    });
+    if (!owner) return reply.code(403).send({ error: 'Доступ запрещён' });
+
+    try {
+      return await loadOlderMessages(folder.accountId, folder.id, parsed.data.count);
+    } catch (err) {
+      app.log.error(err);
+      return reply.code(502).send({ error: 'Не удалось загрузить историю' });
+    }
   }
 );
 

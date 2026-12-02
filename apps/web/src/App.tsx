@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Folder,
   Image as ImageIcon,
@@ -18,6 +18,7 @@ import {
 import { AddAccountModal } from './components/AddAccountModal.js';
 import { AuthScreen } from './components/AuthScreen.js';
 import { SafeEmailFrame } from './components/SafeEmailFrame.js';
+import type { EmailAddress, MailMessage, MessageBody } from './components/types.js';
 
 interface UserInfo {
   id: string;
@@ -30,11 +31,6 @@ interface MailAccount {
   displayName: string | null;
 }
 
-interface EmailAddress {
-  name: string;
-  address: string;
-}
-
 interface MailFolder {
   id: string;
   accountId: string;
@@ -43,20 +39,9 @@ interface MailFolder {
   specialUse: string | null;
 }
 
-interface MailMessage {
-  id: string;
-  accountId: string;
-  uid: number;
-  flags: string[];
-  subject: string;
-  from: EmailAddress[];
-  to: EmailAddress[];
-  date: string | null;
-  snippet: string;
-  text: string | null;
-  safeHtml: string | null;
-  hasBlockedImages: boolean;
-  hasAttachments: boolean;
+interface MessagesResponse {
+  messages: MailMessage[];
+  hasMore: boolean;
 }
 
 function formatSender(from: EmailAddress[]): string {
@@ -94,12 +79,23 @@ export function App() {
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
 
   const [messages, setMessages] = useState<MailMessage[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState('');
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // Тело открытого письма грузится отдельно и кешируется в памяти
+  const [bodies, setBodies] = useState<Record<string, MessageBody>>({});
+  const [bodyLoading, setBodyLoading] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [unblockedIds, setUnblockedIds] = useState<Record<string, boolean>>({});
+  const [loadingOlder, setLoadingOlder] = useState(false);
+
+  const readingPaneRef = useRef<HTMLElement>(null);
+  const listedOnceRef = useRef(false);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const currentViewRef = useRef<{ folderId: string | null }>({ folderId: null });
 
   // Модалки
   const [addAccountOpen, setAddAccountOpen] = useState(false);
@@ -142,32 +138,160 @@ export function App() {
     }
   };
 
-  const loadMessages = async () => {
+  const buildListParams = (offset: number) => {
+    const params = new URLSearchParams();
+    if (offset > 0) params.set('offset', String(offset));
+    if (searchQuery.trim()) {
+      params.set('q', searchQuery.trim());
+    } else if (unifiedMode) {
+      params.set('unified', 'true');
+    } else if (selectedFolderId) {
+      params.set('folderId', selectedFolderId);
+    }
+    return params;
+  };
+
+  // keepSelection — обновление уже открытого списка (sync/отправка):
+  // не сбрасываем выбранное письмо
+  const loadMessages = async (keepSelection = false) => {
     if (!user) return;
     setLoading(true);
     setError(null);
     try {
-      const params = new URLSearchParams();
-      if (searchQuery.trim()) {
-        params.set('q', searchQuery.trim());
-      } else if (unifiedMode) {
-        params.set('unified', 'true');
-      } else if (selectedFolderId) {
-        params.set('folderId', selectedFolderId);
-      }
-
-      const res = await fetch(`/api/messages?${params.toString()}`);
+      const res = await fetch(`/api/messages?${buildListParams(0).toString()}`);
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error ?? `Ошибка сервера: ${res.status}`);
       }
-      const data: MailMessage[] = await res.json();
-      setMessages(data);
-      setSelectedId(data[0]?.id ?? null);
+      const data: MessagesResponse = await res.json();
+      setMessages(data.messages);
+      setHasMore(data.hasMore);
+      currentViewRef.current = { folderId: selectedFolderId };
+      const stillPresent =
+        keepSelection && data.messages.some((m) => m.id === selectedId)
+          ? selectedId
+          : null;
+      setSelectedId(stillPresent ?? data.messages[0]?.id ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось загрузить письма');
     } finally {
       setLoading(false);
+    }
+  };
+
+  // Подгружает следующую страницу писем с сервера (бесконечная лента)
+  const loadMore = async () => {
+    if (loadingMore || !hasMore || loading) return;
+    setLoadingMore(true);
+    try {
+      const res = await fetch(`/api/messages?${buildListParams(messages.length).toString()}`);
+      if (!res.ok) return;
+      const data: MessagesResponse = await res.json();
+      setMessages((prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        return [...prev, ...data.messages.filter((m) => !seen.has(m.id))];
+      });
+      setHasMore(data.hasMore);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  useEffect(() => {
+    if (user) {
+      void loadWorkspace();
+    }
+  }, [user]);
+
+  // Новый вид (папка/поиск/входящие) — сбрасываем ленту и скролл
+  useEffect(() => {
+    if (!user) return;
+    listedOnceRef.current = false;
+    const timer = setTimeout(() => {
+      void loadMessages();
+    }, 200);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, unifiedMode, selectedFolderId, searchQuery]);
+
+  // Сбрасываем прокрутку панели чтения при смене письма
+  useEffect(() => {
+    readingPaneRef.current?.scrollTo({ top: 0 });
+  }, [selectedId]);
+
+  // Лениво догружаем тело выбранного письма
+  useEffect(() => {
+    if (!selectedId || bodies[selectedId]) return;
+    let cancelled = false;
+    const id = selectedId;
+    setBodyLoading(true);
+    void fetch(`/api/messages/${id}`)
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Не удалось загрузить письмо');
+        const body: MessageBody = await res.json();
+        if (!cancelled) setBodies((prev) => ({ ...prev, [id]: body }));
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : 'Ошибка загрузки письма');
+      })
+      .finally(() => {
+        if (!cancelled) setBodyLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId]);
+
+  // Бесконечная лента: подгружаем ещё при приближении к низу списка
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    if (!sentinel) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting && listedOnceRef.current) {
+          void loadMore();
+        }
+      },
+      { rootMargin: '300px' }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasMore, messages.length, loadingMore]);
+
+  // Догрузка более старой истории с почтового сервера в кеш
+  const loadOlderHistory = async () => {
+    setError(null);
+    setLoadingOlder(true);
+    try {
+      const targeted = !unifiedMode && !searchQuery.trim() ? selectedFolderId : null;
+      if (targeted) {
+        const res = await fetch('/api/folders/load-older', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ folderId: targeted, count: 50 }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error ?? 'Не удалось загрузить историю');
+        }
+      } else {
+        // В едином входящем / поиске догружаем «Входящие» всех ящиков
+        const inboxes = folders.filter((f) => f.path.toUpperCase() === 'INBOX');
+        for (const inbox of inboxes) {
+          await fetch('/api/folders/load-older', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ folderId: inbox.id, count: 50 }),
+          }).catch(() => {});
+        }
+      }
+      await loadMessages(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка загрузки истории');
+    } finally {
+      setLoadingOlder(false);
     }
   };
 
@@ -260,7 +384,8 @@ export function App() {
   }
 
   const selected = messages.find((m) => m.id === selectedId) ?? null;
-  const imagesAllowed = selected ? Boolean(unblockedIds[selected.id]) : false;
+  const body = selectedId ? bodies[selectedId] : undefined;
+  const imagesAllowed = selectedId ? Boolean(unblockedIds[selectedId]) : false;
   const accountMap = new Map(accounts.map((a) => [a.id, a.emailAddress]));
 
   return (
@@ -475,10 +600,30 @@ export function App() {
               })}
             </ul>
           )}
+          {accounts.length > 0 && (
+            <div ref={sentinelRef} className="space-y-3 px-4 py-4">
+              {hasMore && (
+                <div className="text-center text-xs text-zinc-500">
+                  {loadingMore ? 'Загрузка...' : ''}
+                </div>
+              )}
+              {!hasMore && messages.length > 0 && (
+                <button
+                  onClick={() => void loadOlderHistory()}
+                  disabled={loadingOlder}
+                  className="w-full rounded-lg border border-dashed border-zinc-800 px-3 py-2 text-xs text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-200 disabled:opacity-50"
+                >
+                  {loadingOlder
+                    ? 'Скачиваем историю с сервера...'
+                    : 'Загрузить более старые письма с сервера'}
+                </button>
+              )}
+            </div>
+          )}
         </aside>
 
         {/* Просмотр письма */}
-        <main className="min-w-0 flex-1 overflow-y-auto bg-zinc-900/30 p-6">
+        <main ref={readingPaneRef} className="min-w-0 flex-1 overflow-y-auto bg-zinc-900/30 p-6">
           {!selected ? (
             <div className="flex h-full items-center justify-center text-sm text-zinc-500">
               Выберите письмо слева для просмотра
@@ -507,7 +652,7 @@ export function App() {
                 </div>
               </div>
 
-              {selected.hasBlockedImages && !imagesAllowed && (
+              {body?.hasBlockedImages && !imagesAllowed && (
                 <div className="flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-950/30 px-4 py-2.5 text-sm text-amber-200">
                   <div className="flex items-center gap-2">
                     <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
@@ -530,14 +675,15 @@ export function App() {
                 </div>
               )}
 
-              {selected.safeHtml ? (
-                <SafeEmailFrame
-                  html={selected.safeHtml}
-                  showImages={imagesAllowed}
-                />
+              {!body ? (
+                <div className="p-6 text-sm text-zinc-500">
+                  {bodyLoading ? 'Загрузка письма...' : 'Не удалось загрузить письмо'}
+                </div>
+              ) : body.safeHtml ? (
+                <SafeEmailFrame html={body.safeHtml} showImages={imagesAllowed} />
               ) : (
                 <pre className="whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-900 p-4 font-sans text-sm text-zinc-200">
-                  {selected.text ?? '(Пустое письмо)'}
+                  {body.text ?? '(Пустое письмо)'}
                 </pre>
               )}
             </div>

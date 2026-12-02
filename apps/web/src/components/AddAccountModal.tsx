@@ -7,18 +7,42 @@ interface AddAccountModalProps {
 }
 
 const PRESETS = [
-  { label: 'Яндекс', imapHost: 'imap.yandex.ru', imapPort: 993, smtpHost: 'smtp.yandex.ru', smtpPort: 465 },
-  { label: 'Mail.ru', imapHost: 'imap.mail.ru', imapPort: 993, smtpHost: 'smtp.mail.ru', smtpPort: 465 },
-  { label: 'Gmail', imapHost: 'imap.gmail.com', imapPort: 993, smtpHost: 'smtp.gmail.com', smtpPort: 465 },
-];
+  {
+    label: 'Яндекс',
+    imapHost: 'imap.yandex.ru',
+    smtpHost: 'smtp.yandex.ru',
+    hint: 'В Яндекс 360/Почте: Настройки → Приложение и пароли → пароли для внешних приложений. Включите IMAP.',
+  },
+  {
+    label: 'Mail.ru',
+    imapHost: 'imap.mail.ru',
+    smtpHost: 'smtp.mail.ru',
+    hint: 'Mail.ru: Настройки → Безопасность → Пароли для внешних приложений. Включите доступ по IMAP.',
+  },
+  {
+    label: 'Gmail',
+    imapHost: 'imap.gmail.com',
+    smtpHost: 'smtp.gmail.com',
+    hint: 'Gmail: включите 2FA, затем создайте «Пароль приложения» на myaccount.google.com/apppasswords. Включите IMAP в настройках Gmail → Пересылка и POP/IMAP.',
+  },
+  {
+    label: 'Другое',
+    imapHost: '',
+    smtpHost: '',
+    hint: 'Обычный вход по логину/паролю работать не будет — приложению нужен пароль приложения. IMAPS:993, SMTPS:465.',
+  },
+] as const;
+
+type Preset = (typeof PRESETS)[number];
 
 export function AddAccountModal({ onClose, onAdded }: AddAccountModalProps) {
   const [emailAddress, setEmailAddress] = useState('');
   const [displayName, setDisplayName] = useState('');
-  const [imapHost, setImapHost] = useState('imap.yandex.ru');
-  const [imapPort, setImapPort] = useState(993);
-  const [smtpHost, setSmtpHost] = useState('smtp.yandex.ru');
-  const [smtpPort, setSmtpPort] = useState(465);
+  const [preset, setPreset] = useState<Preset>(PRESETS[0]);
+  const [imapHost, setImapHost] = useState<string>(PRESETS[0].imapHost);
+  const [imapPort] = useState(993);
+  const [smtpHost, setSmtpHost] = useState<string>(PRESETS[0].smtpHost);
+  const [smtpPort] = useState(465);
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -75,22 +99,29 @@ export function AddAccountModal({ onClose, onAdded }: AddAccountModalProps) {
         </div>
 
         <div className="space-y-3 p-4">
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             {PRESETS.map((p) => (
               <button
                 key={p.label}
                 type="button"
                 onClick={() => {
+                  setPreset(p);
                   setImapHost(p.imapHost);
-                  setImapPort(p.imapPort);
                   setSmtpHost(p.smtpHost);
-                  setSmtpPort(p.smtpPort);
                 }}
-                className="rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+                className={`rounded-md border px-2.5 py-1 text-xs transition ${
+                  preset.label === p.label
+                    ? 'border-indigo-500 bg-indigo-600/20 text-indigo-200'
+                    : 'border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700'
+                }`}
               >
                 {p.label}
               </button>
             ))}
+          </div>
+
+          <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-xs leading-relaxed text-zinc-400">
+            {preset.hint}
           </div>
 
           {error && (
@@ -135,12 +166,12 @@ export function AddAccountModal({ onClose, onAdded }: AddAccountModalProps) {
               className="col-span-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
             />
             <input
-              type="number"
-              required
+              type="text"
+              readOnly
+              tabIndex={-1}
               value={imapPort}
-              onChange={(e) => setImapPort(Number(e.target.value))}
-              placeholder="Порт"
-              className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              aria-label="IMAP порт"
+              className="rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-sm text-zinc-500"
             />
           </div>
 
@@ -154,14 +185,17 @@ export function AddAccountModal({ onClose, onAdded }: AddAccountModalProps) {
               className="col-span-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
             />
             <input
-              type="number"
-              required
+              type="text"
+              readOnly
+              tabIndex={-1}
               value={smtpPort}
-              onChange={(e) => setSmtpPort(Number(e.target.value))}
-              placeholder="Порт"
-              className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              aria-label="SMTP порт"
+              className="rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-sm text-zinc-500"
             />
           </div>
+          <p className="text-[11px] text-zinc-500">
+            Только защищённые соединения: IMAPS 993 / SMTPS 465.
+          </p>
         </div>
 
         <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3">

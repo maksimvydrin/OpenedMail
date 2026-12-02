@@ -63,6 +63,9 @@ export const folders = pgTable(
     specialUse: text('special_use'),
     uidValidity: bigint('uid_validity', { mode: 'number' }),
     lastSyncedUid: integer('last_synced_uid').notNull().default(0),
+    // Курсор догрузки истории CLIENT_BACKFILL: диапазон [1, nextUidToSearch-1]
+    // ещё не загружен в БД. 1 = начало диапазона не загружено.
+    nextUidToSearch: integer('next_uid_to_search').notNull().default(1),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
