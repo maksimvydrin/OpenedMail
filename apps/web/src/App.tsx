@@ -242,14 +242,15 @@ export function App() {
     ]);
     if (accRes.ok) {
       const accData: MailAccount[] = await accRes.json();
-      setAccounts(accData);
-      if (accData.length > 0) {
-        setFromAccountId((current) => current || accData[0]!.id);
+      const list = Array.isArray(accData) ? accData : [];
+      setAccounts(list);
+      if (list.length > 0) {
+        setFromAccountId((current) => current || list[0]!.id);
       }
     }
     if (fldRes.ok) {
       const fldData: MailFolder[] = await fldRes.json();
-      setFolders(fldData);
+      setFolders(Array.isArray(fldData) ? fldData : []);
     }
   };
 
@@ -279,15 +280,16 @@ export function App() {
         throw new Error(body.error ?? `Ошибка сервера: ${res.status}`);
       }
       const data: MessagesResponse = await res.json();
-      setMessages(data.messages);
-      setHasMore(data.hasMore);
+      const list = Array.isArray(data.messages) ? data.messages : [];
+      setMessages(list);
+      setHasMore(data.hasMore ?? false);
       listedOnceRef.current = true;
       const stillPresent =
-        keepSelection && data.messages.some((m) => m.id === selectedId)
+        keepSelection && list.some((m) => m.id === selectedId)
           ? selectedId
           : null;
       // На узких экранах не открываем письмо автоматически: сначала показываем список
-      setSelectedId(stillPresent ?? (isDesktopViewport() ? data.messages[0]?.id ?? null : null));
+      setSelectedId(stillPresent ?? (isDesktopViewport() ? list[0]?.id ?? null : null));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось загрузить письма');
     } finally {
@@ -303,11 +305,12 @@ export function App() {
       const res = await fetch(`/api/messages?${buildListParams(messages.length).toString()}`);
       if (!res.ok) return;
       const data: MessagesResponse = await res.json();
+      const list = Array.isArray(data.messages) ? data.messages : [];
       setMessages((prev) => {
         const seen = new Set(prev.map((m) => m.id));
-        return [...prev, ...data.messages.filter((m) => !seen.has(m.id))];
+        return [...prev, ...list.filter((m) => !seen.has(m.id))];
       });
-      setHasMore(data.hasMore);
+      setHasMore(data.hasMore ?? false);
     } finally {
       setLoadingMore(false);
     }
@@ -329,6 +332,18 @@ export function App() {
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, unifiedMode, selectedFolderId, searchQuery]);
+
+  // Если выбранное письмо пропало из текущего списка (смена ящика, папки,
+  // поиска), на десктопе сразу открываем первое письмо — панель не пустует.
+  useEffect(() => {
+    if (!user || !isDesktopViewport()) return;
+    if (selectedId && messages.some((message) => message.id === selectedId)) return;
+    if (messages.length > 0) {
+      setSelectedId(messages[0]!.id);
+    } else if (selectedId) {
+      setSelectedId(null);
+    }
+  }, [messages, selectedId, user]);
 
   // Сбрасываем прокрутку панели чтения при смене письма
   useEffect(() => {
@@ -401,17 +416,39 @@ export function App() {
       }
 
       if (event.key === 'Escape') {
+        // Сначала закрываем верхний слой интерфейса, и только потом
+        // трогаем поиск/выбранное письмо.
         if (composerOpen) {
           setComposerOpen(false);
-        } else if (document.activeElement === searchInputRef.current && searchQuery) {
-          setSearchQuery('');
+          return;
+        }
+        if (addAccountOpen) {
+          setAddAccountOpen(false);
+          return;
+        }
+        if (navOpen) {
+          setNavOpen(false);
+          return;
+        }
+        if (document.activeElement === searchInputRef.current) {
+          if (searchQuery) {
+            setSearchQuery('');
+          } else {
+            searchInputRef.current?.blur();
+          }
+          return;
+        }
+        // На телефоне Escape закрывает письмо и возвращает к списку.
+        // На десктопе открытое письмо не сбрасываем.
+        if (selectedId && !isDesktopViewport()) {
+          setSelectedId(null);
         }
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [composerOpen, searchQuery]);
+  }, [addAccountOpen, composerOpen, navOpen, searchQuery, selectedId]);
 
   // Догрузка более старой истории с почтового сервера в кеш
   const loadOlderHistory = async () => {
@@ -747,14 +784,32 @@ export function App() {
           <div className="space-y-4">
             {accounts.map((acc) => {
               const accFolders = folders.filter((f) => f.accountId === acc.id);
+              const inbox = accFolders.find((f) => f.path.toUpperCase() === 'INBOX');
+              const accountActive =
+                !unifiedMode &&
+                !searchQuery.trim() &&
+                accFolders.some((f) => f.id === selectedFolderId);
               return (
                 <div key={acc.id}>
-                  <div className="mb-1.5 flex items-center gap-2 px-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!inbox) return;
+                      setSearchQuery('');
+                      setUnifiedMode(false);
+                      setSelectedFolderId(inbox.id);
+                      setNavOpen(false);
+                    }}
+                    title="Открыть входящие этого ящика"
+                    className={`mb-1.5 flex w-full items-center gap-2 rounded-full px-3 py-1 text-left transition hover:bg-raised ${
+                      accountActive ? 'text-brand-soft' : 'text-muted'
+                    }`}
+                  >
                     <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-brand-soft/80" />
-                    <span className="truncate text-[11px] font-medium tracking-wide text-muted uppercase">
+                    <span className="truncate text-[11px] font-medium tracking-wide uppercase">
                       {acc.emailAddress}
                     </span>
-                  </div>
+                  </button>
                   <ul className="space-y-0.5">
                     {accFolders.map((folder) => {
                       const active =
@@ -1026,9 +1081,9 @@ export function App() {
                           </span>
                         )}
                       </div>
-                      {selected.to.length > 0 && (
+                      {(selected.to ?? []).length > 0 && (
                         <div className="mt-0.5 truncate text-xs text-muted">
-                          Кому: {selected.to.map((address) => address.address).join(', ')}
+                          Кому: {(selected.to ?? []).map((address) => address.address).join(', ')}
                         </div>
                       )}
                     </div>
