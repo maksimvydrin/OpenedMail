@@ -1,5 +1,5 @@
 # fly.toml - конфигурация для деплоя на Fly.io
-app = "openedmail"
+app = "maks-tender-canyon-6287"
 primary_region = "fra"
 
 [build]

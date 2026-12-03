@@ -297,7 +297,7 @@ app.get<{
     const accounts = await db.query.mailAccounts.findMany({
       where: eq(mailAccounts.userId, user.id),
     });
-    if (accounts.length === 0) return [];
+    if (accounts.length === 0) return { messages: [], hasMore: false };
 
     const userAccountIds = accounts.map((a) => a.id);
     const search = request.query.q?.trim();
@@ -319,7 +319,7 @@ app.get<{
       const inboxIds = userFolders
         .filter((f) => f.path.toUpperCase() === 'INBOX')
         .map((f) => f.id);
-      if (inboxIds.length === 0) return [];
+      if (inboxIds.length === 0) return { messages: [], hasMore: false };
       conditions.push(inArray(messages.folderId, inboxIds));
     } else if (request.query.folderId) {
       const folderId = request.query.folderId;
@@ -332,7 +332,7 @@ app.get<{
       if (!ownFolder) return reply.code(403).send({ error: 'Доступ запрещён' });
       conditions.push(eq(messages.folderId, folderId));
     } else {
-      return [];
+      return { messages: [], hasMore: false };
     }
 
     const offset = Math.max(0, Number(request.query.offset) || 0);
