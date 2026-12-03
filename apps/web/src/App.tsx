@@ -420,14 +420,18 @@ export function App() {
           } else {
             searchInputRef.current?.blur();
           }
+          return;
         }
-        // Открытое письмо Escape не закрывает — его убирает только пользователь.
+        // Escape закрывает открытое письмо и возвращает к списку.
+        if (selectedId) {
+          setSelectedId(null);
+        }
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [addAccountOpen, composerOpen, navOpen, searchQuery]);
+  }, [addAccountOpen, composerOpen, navOpen, searchQuery, selectedId]);
 
   // Догрузка более старой истории с почтового сервера в кеш
   const loadOlderHistory = async () => {
