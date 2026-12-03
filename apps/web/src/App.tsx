@@ -176,10 +176,6 @@ function buildReplySubject(subject: string): string {
   return /^re:/i.test(subject.trim()) ? subject : `Re: ${subject}`;
 }
 
-function isDesktopViewport(): boolean {
-  return typeof window !== 'undefined' && window.matchMedia('(min-width: 768px)').matches;
-}
-
 export function App() {
   const [user, setUser] = useState<UserInfo | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
@@ -288,8 +284,8 @@ export function App() {
         keepSelection && list.some((m) => m.id === selectedId)
           ? selectedId
           : null;
-      // На узких экранах не открываем письмо автоматически: сначала показываем список
-      setSelectedId(stillPresent ?? (isDesktopViewport() ? list[0]?.id ?? null : null));
+      // Письмо не открываем автоматически — только по клику пользователя.
+      setSelectedId(stillPresent);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось загрузить письма');
     } finally {
@@ -332,18 +328,6 @@ export function App() {
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, unifiedMode, selectedFolderId, searchQuery]);
-
-  // Если выбранное письмо пропало из текущего списка (смена ящика, папки,
-  // поиска), на десктопе сразу открываем первое письмо — панель не пустует.
-  useEffect(() => {
-    if (!user || !isDesktopViewport()) return;
-    if (selectedId && messages.some((message) => message.id === selectedId)) return;
-    if (messages.length > 0) {
-      setSelectedId(messages[0]!.id);
-    } else if (selectedId) {
-      setSelectedId(null);
-    }
-  }, [messages, selectedId, user]);
 
   // Сбрасываем прокрутку панели чтения при смене письма
   useEffect(() => {
@@ -436,19 +420,14 @@ export function App() {
           } else {
             searchInputRef.current?.blur();
           }
-          return;
         }
-        // На телефоне Escape закрывает письмо и возвращает к списку.
-        // На десктопе открытое письмо не сбрасываем.
-        if (selectedId && !isDesktopViewport()) {
-          setSelectedId(null);
-        }
+        // Открытое письмо Escape не закрывает — его убирает только пользователь.
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [addAccountOpen, composerOpen, navOpen, searchQuery, selectedId]);
+  }, [addAccountOpen, composerOpen, navOpen, searchQuery]);
 
   // Догрузка более старой истории с почтового сервера в кеш
   const loadOlderHistory = async () => {
